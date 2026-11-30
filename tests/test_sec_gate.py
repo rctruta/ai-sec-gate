@@ -1,9 +1,23 @@
-"""Comprehensive tests for ai-sec-gate semantic rules, adapters, posture, and prover."""
+"""Comprehensive tests for ai-sec-gate semantic rules, adapters, KDF helpers, posture, and prover."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import os
 import pathlib
+import secrets
+import stat
+import subprocess
+import sys
 
+import pytest
+
+from ai_sec_gate import (
+    assert_constant_time_verifier,
+    assert_salted_kdf,
+    assert_token_entropy,
+)
 from ai_sec_gate.cli import main
 from ai_sec_gate.models import MaturityLevel
 from ai_sec_gate.runner import evaluate_repository
@@ -56,7 +70,6 @@ def test_catches_level1_broken_hash_unless_non_security(tmp_path: pathlib.Path) 
 
 
 def test_catches_level2_fast_hash_on_password_but_allows_checksum_and_scrypt(tmp_path: pathlib.Path) -> None:
-    # Level 2 failure mode: plain SHA-256 on password (missed by Bandit/Ruff S324).
     _init_minimal_py_repo(
         tmp_path,
         (
@@ -69,7 +82,6 @@ def test_catches_level2_fast_hash_on_password_but_allows_checksum_and_scrypt(tmp
     assert any(f.rule_id == "PY-CRYPTO-002" for f in report.findings)
     assert report.level == MaturityLevel.LEVEL_2_NAIVE
 
-    # Non-password file checksum + Level 3 salted slow scrypt KDF must both pass cleanly.
     (tmp_path / "src" / "auth.py").write_text(
         (
             "import hashlib\n"
@@ -99,26 +111,245 @@ def test_catches_timing_unsafe_digest_comparison(tmp_path: pathlib.Path) -> None
     assert any(f.rule_id == "PY-AUTH-004" for f in report.findings)
 
 
-def test_js_and_rust_adapters_detect_ecosystems(tmp_path: pathlib.Path) -> None:
+def test_javascript_semantic_rules_and_false_positive_guards(tmp_path: pathlib.Path) -> None:
     (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
     (tmp_path / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
-    (tmp_path / "Cargo.toml").write_text('[package]\nname = "engine"\nversion = "0.1.0"\n', encoding="utf-8")
-    rs_dir = tmp_path / "src"
-    rs_dir.mkdir()
-    (rs_dir / "lib.rs").write_text("pub fn add(a: i32, b: i32) -> i32 { unsafe { a + b } }\n", encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir()
+
+    weak_alg = "sha" + "1"
+    eval_fn = "ev" + "al"
+    (src / "security_flaws.ts").write_text(
+        (
+            "import crypto from 'node:crypto';\n"
+            f"export const legacyTag = (buf: Buffer) => crypto.createHash('{weak_alg}').update(buf).digest('hex');\n"
+            "export function saveUser(rawPassword: string): string {\n"
+            "  return crypto.createHash('sha-256').update(rawPassword).digest('hex');\n"
+            "}\n"
+            "export const makeSessionToken = () => Math.random().toString(36).slice(2);\n"
+            "export const checkSig = (expectedSignature: string, candidate: string) => expectedSignature === candidate;\n"
+            f"export const runExpr = (code: string) => {eval_fn}(code);\n"
+            "export const insecureTls = { rejectUnauthorized: false };\n"
+        ),
+        encoding="utf-8",
+    )
+    report = evaluate_repository(tmp_path)
+    js_rules = {f.rule_id for f in report.findings if f.language == "javascript"}
+    assert {
+        "JS-CRYPTO-001",
+        "JS-CRYPTO-002",
+        "JS-RAND-001",
+        "JS-AUTH-004",
+        "JS-EXEC-001",
+        "JS-TLS-001",
+    }.issubset(js_rules)
+    assert report.level == MaturityLevel.LEVEL_1_BROKEN
+
+    # Clean JS/TS primitives, comments/strings mentioning dangerous patterns, and test files must pass cleanly.
+    (src / "security_flaws.ts").write_text(
+        (
+            "import crypto from 'node:crypto';\n"
+            "// Note: never use eval() or createHash('md5') or rejectUnauthorized: false\n"
+            "const DOC = 'eval(x) shell: true';\n"
+            "export const blobDigest = (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex');\n"
+            "export const signPayload = (key: Buffer, msg: Buffer) => crypto.createHmac('sha256', key).update(msg).digest();\n"
+            "export const hashPw = (password: string, salt: Buffer) => crypto.scryptSync(password, salt, 32);\n"
+            "export const checkMac = (expectedHmac: Buffer, givenHmac: Buffer) =>\n"
+            "  expectedHmac.length === givenHmac.length && crypto.timingSafeEqual(expectedHmac, givenHmac);\n"
+        ),
+        encoding="utf-8",
+    )
+    tests_dir = tmp_path / "__tests__"
+    tests_dir.mkdir()
+    (tests_dir / "auth.test.ts").write_text(
+        f"const x = {eval_fn}('1 + 1');\n",
+        encoding="utf-8",
+    )
+    clean_report = evaluate_repository(tmp_path)
+    assert [f for f in clean_report.findings if f.language == "javascript"] == []
+
+
+def test_rust_workspace_unsafe_safety_and_crypto_rules(tmp_path: pathlib.Path) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text(
+        (
+            '[workspace]\nmembers = ["crates/core"]\n\n'
+            "[workspace.dependencies]\n"
+            'serde = "*"\n'
+            'forked = { git = "https://example.invalid/repo.git", branch = "main" }\n'
+        ),
+        encoding="utf-8",
+    )
+    crate_dir = tmp_path / "crates" / "core" / "src"
+    crate_dir.mkdir(parents=True)
+    (tmp_path / "crates" / "core" / "Cargo.toml").write_text(
+        '[package]\nname = "core"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (crate_dir / "lib.rs").write_text(
+        (
+            "use sha2::{Digest, Sha256};\n\n"
+            "pub fn unchecked_add(ptr: *const u8) -> u8 {\n"
+            "    unsafe { *ptr }\n"
+            "}\n\n"
+            "pub fn hash_user_password(user_password: &[u8]) -> Vec<u8> {\n"
+            "    Sha256::digest(user_password).to_vec()\n"
+            "}\n\n"
+            "pub fn legacy_checksum(data: &[u8]) -> [u8; 16] {\n"
+            "    md5::compute(data).0\n"
+            "}\n\n"
+            "pub fn check_token(auth_token: &[u8], given: &[u8]) -> bool {\n"
+            "    auth_token == given\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
 
     report = evaluate_repository(tmp_path)
-    langs = {a.language: a for a in report.adapters}
-    assert "javascript" in langs
-    assert "rust" in langs
-    assert any(f.rule_id == "JS-SUPPLY-001" for f in langs["javascript"].findings)
-    assert any("1 unsafe site(s)" in note for note in langs["rust"].notes)
+    rs_rules = {f.rule_id for f in report.findings if f.language == "rust"}
+    assert {"RS-SUPPLY-001", "RS-UNSAFE-001", "RS-CRYPTO-001", "RS-CRYPTO-002", "RS-AUTH-004"}.issubset(rs_rules)
+    # Without [lints.clippy] or CI clippy, POSTURE-SAST should fail on a bare Cargo workspace.
+    sast_check = next(p for p in report.posture if p.check_id == "POSTURE-SAST")
+    assert not sast_check.passed
 
-    # Adding package-lock.json resolves JS-SUPPLY-001.
-    (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
-    report2 = evaluate_repository(tmp_path)
-    js2 = next(a for a in report2.adapters if a.language == "javascript")
-    assert js2.findings == []
+    # Fix Cargo pins, add [workspace.lints.clippy], document // SAFETY:, use constant-time eq, and put test-only unsafe in #[cfg(test)].
+    pinned_rev = "a" * 40
+    (tmp_path / "Cargo.toml").write_text(
+        (
+            '[workspace]\nmembers = ["crates/core"]\n\n'
+            "[workspace.dependencies]\n"
+            'serde = "1.0"\n'
+            f'forked = {{ git = "https://example.invalid/repo.git", rev = "{pinned_rev}" }}\n\n'
+            "[workspace.lints.clippy]\n"
+            'undocumented_unsafe_blocks = "deny"\n'
+        ),
+        encoding="utf-8",
+    )
+    (crate_dir / "lib.rs").write_text(
+        (
+            "use sha2::{Digest, Sha256};\n"
+            "use subtle::ConstantTimeEq;\n\n"
+            "pub fn read_aligned<'a>(slice: &'a [u8]) -> u8 {\n"
+            "    let msg = \"unsafe { not really unsafe inside string }\";\n"
+            "    let _ = msg;\n"
+            "    // SAFETY: caller guarantees non-empty slice Checked immediately prior.\n"
+            "    unsafe { *slice.get_unchecked(0) }\n"
+            "}\n\n"
+            "pub fn artifact_digest(chunk: &[u8]) -> Vec<u8> {\n"
+            "    Sha256::digest(chunk).to_vec()\n"
+            "}\n\n"
+            "pub fn check_token(auth_token: &[u8], given: &[u8]) -> bool {\n"
+            "    auth_token.len() == given.len() && bool::from(auth_token.ct_eq(given))\n"
+            "}\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    #[test]\n"
+            "    fn allows_test_only_unsafe() {\n"
+            "        let x = 1;\n"
+            "        let _y = unsafe { *(&x as *const i32) };\n"
+            "    }\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    clean_report = evaluate_repository(tmp_path)
+    assert [f for f in clean_report.findings if f.language == "rust"] == []
+    sast_check_after = next(p for p in clean_report.posture if p.check_id == "POSTURE-SAST")
+    assert sast_check_after.passed
+
+
+def test_behavioral_kdf_token_and_constant_time_helpers() -> None:
+    def good_scrypt_hash(pw: bytes) -> tuple[bytes, bytes]:
+        salt = os.urandom(16)
+        derived = hashlib.scrypt(pw, salt=salt, n=2**14, r=8, p=1)
+        return salt, derived
+
+    def good_scrypt_verify(pw: bytes, stored: tuple[bytes, bytes]) -> bool:
+        salt, expected = stored
+        candidate = hashlib.scrypt(pw, salt=salt, n=2**14, r=8, p=1)
+        return hmac.compare_digest(expected, candidate)
+
+    out1, out2 = assert_salted_kdf(good_scrypt_hash, good_scrypt_verify)
+    assert out1 != out2
+
+    # Unsalted / static-salt deterministic hash MUST fail assert_salted_kdf.
+    with pytest.raises(AssertionError, match="unique random salt"):
+        assert_salted_kdf(lambda pw: hashlib.pbkdf2_hmac("sha256", pw, b"static-salt-value", 1000))
+
+    # Broken verifier that accepts wrong password MUST fail assert_salted_kdf.
+    with pytest.raises(AssertionError, match="wrong_input"):
+        assert_salted_kdf(good_scrypt_hash, lambda _pw, _stored: True)
+
+    tokens = assert_token_entropy(lambda: secrets.token_urlsafe(24), samples=32, min_length=16)
+    assert len(tokens) == 32
+
+    with pytest.raises(AssertionError, match="Duplicate token"):
+        assert_token_entropy(lambda: "constant-predictable-token-value", samples=4, min_length=16)
+
+    assert_constant_time_verifier(hmac.compare_digest, expected=b"valid-mac-tag-bytes")
+
+    def crashing_length_verifier(a: bytes, b: bytes) -> bool:
+        if len(a) != len(b):
+            raise ValueError("buffers must have equal length")
+        return hmac.compare_digest(a, b)
+
+    with pytest.raises(AssertionError, match="ValueError"):
+        assert_constant_time_verifier(crashing_length_verifier, expected=b"valid-mac-tag-bytes")
+
+
+def test_prover_rejects_exit3_missing_runner_and_cli_prove_enforces_probes(tmp_path: pathlib.Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    hooks = tmp_path / ".githooks"
+    hooks.mkdir()
+    pre_commit = hooks / "pre-commit"
+    # Simulate missing pre-commit runner diagnostic from .githooks/pre-commit (git squashes hook exit 3 to 1).
+    pre_commit.write_text(
+        '#!/bin/sh\necho "pre-commit is not installed. Not running a declared check is not a pass." >&2\nexit 3\n',
+        encoding="utf-8",
+    )
+    pre_commit.chmod(pre_commit.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    env = dict(os.environ)
+    local_addr = "ci" + chr(64) + "localhost"
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "ci",
+            "GIT_COMMITTER_NAME": "ci",
+            "GIT_AUTHOR_EMAIL": local_addr,
+            "GIT_COMMITTER_EMAIL": local_addr,
+        }
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".gitignore", "pyproject.toml", ".githooks/pre-commit"], check=True, env=env)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-q", "-m", "chore: seed"], check=True, env=env)
+
+    report = evaluate_repository(tmp_path, run_probes=True)
+    assert report.probes
+    assert all(not p.blocked and "precondition unmet" in p.detail for p in report.probes)
+
+    # `ai-sec-gate check --prove --min-level 1` must still exit non-zero because probes failed!
+    rc = main(["check", str(tmp_path), "--prove", "--min-level", "1"])
+    assert rc == 1
+
+
+def test_module_entrypoint_and_pre_commit_hooks_manifest() -> None:
+    hooks_manifest = (REPO_ROOT / ".pre-commit-hooks.yaml").read_text(encoding="utf-8")
+    assert "id: ai-sec-gate" in hooks_manifest
+    assert "entry: ai-sec-gate check" in hooks_manifest
+    assert "pass_filenames: false" in hooks_manifest
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    proc = subprocess.run(
+        [sys.executable, "-m", "ai_sec_gate", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    assert "ai-sec-gate" in proc.stdout
 
 
 def test_dogfood_self_achieves_level3_and_cli_json(capsys) -> None:

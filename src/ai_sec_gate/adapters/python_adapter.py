@@ -203,6 +203,7 @@ class PythonAdapter(LanguageAdapter):
         cfg: dict[str, Any],
         *,
         with_deps_audit: bool = False,
+        with_clippy: bool = False,
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
         py_files = iter_source_files(root, (".py",), ignore_dirs)

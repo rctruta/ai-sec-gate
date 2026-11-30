@@ -84,10 +84,31 @@ def _check_sast_configured(root: pathlib.Path) -> PostureCheck:
         except tomllib.TOMLDecodeError:
             pass
 
-    if (root / "Cargo.toml").is_file():
-        return PostureCheck("POSTURE-SAST", True, 3, "Rust compiler memory/type safety active (Cargo.toml).")
+    cargo_toml = root / "Cargo.toml"
+    if cargo_toml.is_file():
+        try:
+            cdata = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+            has_clippy_table = bool(
+                cdata.get("lints", {}).get("clippy")
+                or cdata.get("workspace", {}).get("lints", {}).get("clippy")
+            )
+            if has_clippy_table:
+                return PostureCheck("POSTURE-SAST", True, 3, "Clippy lints configured in Cargo.toml.")
+        except tomllib.TOMLDecodeError:
+            pass
+        for wf in _workflow_files(root):
+            if "clippy" in wf.read_text(encoding="utf-8", errors="ignore"):
+                return PostureCheck("POSTURE-SAST", True, 3, f"cargo clippy enforced in {wf.name}.")
 
-    return PostureCheck("POSTURE-SAST", False, 3, "No SAST rule set (e.g. Ruff 'S' / Bandit) configured.")
+    pre_commit = root / ".pre-commit-config.yaml"
+    if pre_commit.is_file() and "ai-sec-gate" in pre_commit.read_text(encoding="utf-8", errors="ignore"):
+        return PostureCheck("POSTURE-SAST", True, 3, "ai-sec-gate wired in .pre-commit-config.yaml.")
+
+    for js_cfg in ("eslint.config.js", "eslint.config.mjs", ".eslintrc.json", ".eslintrc.js", "biome.json"):
+        if (root / js_cfg).is_file():
+            return PostureCheck("POSTURE-SAST", True, 3, f"JS/TS static analyzer configured ({js_cfg}).")
+
+    return PostureCheck("POSTURE-SAST", False, 3, "No SAST rule set (Ruff 'S', Clippy lints, ESLint/Biome, or ai-sec-gate hook) configured.")
 
 
 def _workflow_files(root: pathlib.Path) -> list[pathlib.Path]:
@@ -125,7 +146,15 @@ def _check_ci_sha_pinning(root: pathlib.Path, sha_len: int) -> PostureCheck:
 
 def _check_ci_dep_audit(root: pathlib.Path) -> PostureCheck:
     workflows = _workflow_files(root)
-    audit_tokens = ("pip-audit", "npm audit", "pnpm audit", "yarn npm audit", "cargo audit", "cargo-audit")
+    audit_tokens = (
+        "pip-audit",
+        "npm audit",
+        "pnpm audit",
+        "yarn npm audit",
+        "cargo audit",
+        "cargo-audit",
+        "--with-deps-audit",
+    )
     for wf in workflows:
         text = wf.read_text(encoding="utf-8", errors="ignore")
         for tok in audit_tokens:

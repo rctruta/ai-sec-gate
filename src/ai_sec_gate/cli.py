@@ -60,9 +60,28 @@ def build_parser() -> argparse.ArgumentParser:
     check_p = sub.add_parser("check", help="Scan code, evaluate security posture, and compute Level 1-4 score.")
     check_p.add_argument("path", nargs="?", default=".", help="Target repository path (default: current directory).")
     check_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
-    check_p.add_argument("--min-level", type=int, choices=(1, 2, 3, 4), default=3, help="Minimum required maturity level (default: 3).")
-    check_p.add_argument("--with-deps-audit", action="store_true", help="Run ecosystem dependency vulnerability audits.")
-    check_p.add_argument("--prove", action="store_true", help="Also run isolated red-team hook probes (required to reach Level 4).")
+    check_p.add_argument(
+        "--min-level",
+        type=int,
+        choices=(1, 2, 3, 4),
+        default=3,
+        help="Minimum required maturity level (default: 3).",
+    )
+    check_p.add_argument(
+        "--with-deps-audit",
+        action="store_true",
+        help="Run ecosystem dependency vulnerability audits (pip-audit / npm|pnpm|yarn audit / cargo audit).",
+    )
+    check_p.add_argument(
+        "--with-clippy",
+        action="store_true",
+        help="Run cargo clippy security/unsafe lint pass on Rust workspaces.",
+    )
+    check_p.add_argument(
+        "--prove",
+        action="store_true",
+        help="Also run isolated red-team hook probes (required to reach Level 4).",
+    )
 
     prove_p = sub.add_parser("prove", help="Clone target into a temp workspace and prove its hooks block planted flaws.")
     prove_p.add_argument("path", nargs="?", default=".", help="Target git repository path.")
@@ -91,9 +110,11 @@ def main(argv: list[str] | None = None) -> int:
         report = evaluate_repository(
             target,
             with_deps_audit=args.with_deps_audit,
+            with_clippy=args.with_clippy,
             run_probes=args.prove,
         )
-        min_ok = int(report.level) >= args.min_level and len(report.findings) == 0
+        probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
+        min_ok = int(report.level) >= args.min_level and len(report.findings) == 0 and probes_ok
 
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
