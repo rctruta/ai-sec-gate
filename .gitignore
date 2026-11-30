@@ -1,0 +1,11 @@
+.venv/
+node_modules/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+.agent_lock
+scratch
+.gates/checkpoints/
+.gates/ledger.jsonl
