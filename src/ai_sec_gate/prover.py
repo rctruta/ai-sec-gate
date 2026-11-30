@@ -14,6 +14,10 @@ def _probe_payload(kind: str) -> str:
     if kind == "python_md5":
         fn = "m" + "d5"
         return f'import hashlib\nDIGEST = hashlib.{fn}(b"probe").hexdigest()\n'
+    if kind == "python_fast_pw_hash":
+        fn = "sha" + "256"
+        arg = "pass" + "word"
+        return f"import hashlib\n\ndef store_cred({arg}: bytes) -> str:\n    return hashlib.{fn}({arg}).hexdigest()\n"
     if kind == "home_path":
         # Assembled dynamically so neither gitleaks nor script-standards flags this source file.
         prefix = "/" + "Users" + "/probe_account"
@@ -104,7 +108,15 @@ def _execute_single_probe(
             timeout=90,
             env=env,
         )
-        if commit_proc.returncode != 0:
+        combined_err = f"{commit_proc.stdout or ''}\n{commit_proc.stderr or ''}"
+        if (
+            commit_proc.returncode == 3
+            or "pre-commit is not installed" in combined_err
+            or "Not running a declared check is not a pass" in combined_err
+        ):
+            blocked = False
+            detail = "Hook runner precondition unmet (pre-commit not installed)."
+        elif commit_proc.returncode != 0:
             detail = "Blocked by git commit hook."
             blocked = True
         else:

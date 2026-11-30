@@ -10,10 +10,17 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - name: Cache pre-commit environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-py3.12-${{ hashFiles('.pre-commit-config.yaml') }}
       - run: |
           uv sync
+          uv tool install pre-commit
           git config core.hooksPath .githooks   # hooks do not clone
           .venv/bin/pytest
+          .venv/bin/python -m ai_sec_gate check . --prove --min-level 4
           AUDIT_REQS="$(mktemp)"
           uv pip freeze --python .venv/bin/python > "$AUDIT_REQS"
           uvx pip-audit --no-deps --disable-pip -r "$AUDIT_REQS"

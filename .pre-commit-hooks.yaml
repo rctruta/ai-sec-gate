@@ -1,0 +1,16 @@
+- id: ai-sec-gate
+  name: ai-sec-gate security posture & semantic AST check
+  description: Verify repository security posture and semantic crypto/auth invariants across Python, JS/TS, and Rust.
+  entry: ai-sec-gate check
+  language: python
+  pass_filenames: false
+  always_run: true
+
+- id: ai-sec-gate-prove
+  name: ai-sec-gate active red-team hook prover
+  description: Clone repository into an isolated temp workspace and verify pre-commit hooks block planted flaws.
+  entry: ai-sec-gate check --prove --min-level 4
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [manual, pre-push]

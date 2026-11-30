@@ -2,7 +2,7 @@
 # Loaded at runtime via stdlib tomllib and overridable per target repository
 # under [tool.ai_sec_gate] in pyproject.toml or .ai-sec-gate.toml.
 
-schema_version = 1
+schema_version = 2
 
 [crypto]
 # Fast cryptographic hashes: safe for checksums/HMACs, unsafe for password storage (Level 2).
@@ -17,6 +17,7 @@ fast_hashes = [
     "sha3_512",
     "blake2b",
     "blake2s",
+    "blake3",
 ]
 
 # Broken hashes that should never be used for security purposes (Level 1).
@@ -26,6 +27,7 @@ broken_hashes = ["md4", "md5", "sha1"]
 approved_kdfs = [
     "scrypt",
     "pbkdf2_hmac",
+    "pbkdf2",
     "bcrypt",
     "argon2",
     "PasswordHasher",
@@ -52,14 +54,37 @@ secret_compare_identifiers = [
     "secret_token",
 ]
 
+# Identifier substrings indicating CSPRNG-sensitive tokens/nonces (never Math.random).
+random_secret_identifiers = [
+    "token",
+    "secret",
+    "nonce",
+    "api_key",
+    "session_id",
+    "csrf",
+    "salt",
+    "otp",
+]
+
 [posture]
 sha_pin_length = 40
+level_1_rules = [
+    "PY-CRYPTO-001",
+    "PY-CRYPTO-003",
+    "JS-CRYPTO-001",
+    "JS-RAND-001",
+    "JS-EXEC-001",
+    "JS-TLS-001",
+    "RS-CRYPTO-001",
+]
 ignore_dirs = [
     ".git",
     ".venv",
     "venv",
     "node_modules",
     "target",
+    "dist",
+    "build",
     "__pycache__",
     ".pytest_cache",
     ".ruff_cache",

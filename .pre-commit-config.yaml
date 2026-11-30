@@ -45,3 +45,11 @@ repos:
     rev: v8.30.1
     hooks:
       - id: gitleaks
+
+  - repo: local
+    hooks:
+      - id: ai-sec-gate-self
+        name: ai-sec-gate semantic & posture self-check
+        entry: python3 -c "import sys; sys.path.insert(0, 'src'); from ai_sec_gate.cli import main; raise SystemExit(main(['check', '.']))"
+        language: system
+        pass_filenames: false

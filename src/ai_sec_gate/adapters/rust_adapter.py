@@ -1,4 +1,4 @@
-"""Rust / Cargo security adapter skeleton (unsafe inventory + cargo-audit hook)."""
+"""Rust / Cargo workspace security adapter: Cargo hygiene, unsafe SAFETY comments, crypto/auth rules, and Clippy/cargo-audit."""
 from __future__ import annotations
 
 import json
@@ -6,12 +6,144 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tomllib
 from typing import Any
 
-from ai_sec_gate.adapters.base import LanguageAdapter, iter_source_files
+from ai_sec_gate.adapters.base import (
+    LanguageAdapter,
+    iter_source_files,
+    matches_normalized,
+    strip_c_comments,
+)
 from ai_sec_gate.models import AdapterResult, Finding
 
-UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)")
+UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b)")
+SAFETY_COMMENT_RE = re.compile(r"(?://|/\*|\*)\s*(?:SAFETY|#\s*Safety)\s*:?", re.IGNORECASE)
+RS_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+RS_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
+RS_BROKEN_HASH_RE = re.compile(
+    r"(?:\bMd5\s*::\s*(?:new|digest)\b|\bmd5\s*::\s*compute\b|\bMd4\s*::\s*(?:new|digest)\b"
+    r"|\bSha1\s*::\s*(?:new|digest)\b|\bsha1_smol\s*::)"
+)
+RS_FAST_HASH_RE = re.compile(
+    r"\b(Sha224|Sha256|Sha384|Sha512|Sha3_256|Sha3_512|Blake2b|Blake2s|blake3)\s*::\s*(?:new|digest|hash)\b"
+)
+RS_COMPARE_RE = re.compile(r"([^=!;\n]+?)\s*(==|!=)\s*([^=;\n]+)")
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def _blank_cfg_test_modules(source: str) -> str:
+    """Replace `#[cfg(test)] mod ... { ... }` bodies with spaces, preserving newlines."""
+    chars = list(source)
+    n = len(source)
+    for match in CFG_TEST_RE.finditer(source):
+        i = match.end()
+        # Advance to opening `{` of the annotated module/fn, skipping attributes/whitespace/keywords.
+        while i < n and source[i] != "{":
+            if source[i] == ";":
+                break
+            i += 1
+        if i >= n or source[i] != "{":
+            continue
+        depth = 0
+        start = match.start()
+        while i < n:
+            if source[i] == "{":
+                depth += 1
+            elif source[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    for k in range(start, i + 1):
+                        if chars[k] != "\n":
+                            chars[k] = " "
+                    break
+            i += 1
+    return "".join(chars)
+
+
+def _discover_cargo_manifests(root: pathlib.Path) -> list[pathlib.Path]:
+    root_manifest = root / "Cargo.toml"
+    if not root_manifest.is_file():
+        return []
+    manifests = [root_manifest]
+    try:
+        data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return manifests
+
+    members = data.get("workspace", {}).get("members", [])
+    if isinstance(members, list):
+        for pattern in members:
+            if not isinstance(pattern, str):
+                continue
+            for match in sorted(root.glob(pattern)):
+                candidate = match / "Cargo.toml" if match.is_dir() else match
+                if candidate.is_file() and candidate not in manifests:
+                    manifests.append(candidate)
+    return manifests
+
+
+def _has_safety_comment(raw_lines: list[str], line_idx: int) -> bool:
+    """Return True if the unsafe line or immediately preceding comment/attr block documents SAFETY."""
+    if SAFETY_COMMENT_RE.search(raw_lines[line_idx]):
+        return True
+    j = line_idx - 1
+    steps = 0
+    while j >= 0 and steps < 10:
+        stripped = raw_lines[j].strip()
+        if not stripped:
+            j -= 1
+            steps += 1
+            continue
+        if SAFETY_COMMENT_RE.search(stripped):
+            return True
+        if stripped.startswith(("//", "/*", "*", "#[")):
+            j -= 1
+            steps += 1
+            continue
+        break
+    return False
+
+
+def _compute_rs_fn_scopes(st_lines: list[str]) -> list[set[str]]:
+    scopes_per_line: list[set[str]] = []
+    stack: list[tuple[int, set[str]]] = []
+    brace_depth = 0
+    pending: set[str] | None = None
+
+    for line in st_lines:
+        m = RS_FN_RE.search(line)
+        if m:
+            pending = set(RS_IDENT_RE.findall(m.group(1) + " " + m.group(2)))
+
+        for ch in line:
+            if ch == "{":
+                brace_depth += 1
+                if pending is not None:
+                    stack.append((brace_depth, pending))
+                    pending = None
+            elif ch == "}":
+                while stack and stack[-1][0] == brace_depth:
+                    stack.pop()
+                brace_depth = max(0, brace_depth - 1)
+
+        if ";" in line and pending is not None and "{" not in line:
+            pending = None
+
+        active: set[str] = set()
+        for _, ids in stack:
+            active.update(ids)
+        scopes_per_line.append(active)
+    return scopes_per_line
+
+
+def _rs_stmt_window(st_lines: list[str], idx: int) -> str:
+    parts = [st_lines[idx]]
+    cur = idx
+    while cur + 1 < len(st_lines) and cur < idx + 3 and ";" not in st_lines[cur] and "}" not in st_lines[cur]:
+        cur += 1
+        parts.append(st_lines[cur])
+    return "\n".join(parts)
 
 
 class RustAdapter(LanguageAdapter):
@@ -26,26 +158,254 @@ class RustAdapter(LanguageAdapter):
         cfg: dict[str, Any],
         *,
         with_deps_audit: bool = False,
+        with_clippy: bool = False,
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
         rs_files = iter_source_files(root, (".rs",), ignore_dirs)
+        manifests = _discover_cargo_manifests(root)
         result = AdapterResult(language=self.language, detected=True, files_scanned=len(rs_files))
+
+        for manifest in manifests:
+            result.findings.extend(self._check_cargo_manifest(root, manifest))
 
         unsafe_sites = 0
         for path in rs_files:
+            rel = path.relative_to(root).as_posix()
+            is_test = rel.startswith("tests/") or "/tests/" in rel or rel.startswith("benches/")
             try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
+                raw = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            unsafe_sites += len(UNSAFE_BLOCK_RE.findall(text))
+
+            prod_raw = raw if is_test else _blank_cfg_test_modules(raw)
+            structural = strip_c_comments(prod_raw, blank_strings=True, single_quote_strings=False)
+            unsafe_sites += len(UNSAFE_ITEM_RE.findall(structural))
+
+            if not is_test:
+                result.findings.extend(self._scan_rs_source(rel, prod_raw, structural, cfg))
 
         result.notes.append(
-            f"Rust adapter skeleton active ({len(rs_files)} .rs files, {unsafe_sites} unsafe site(s) inventoried)."
+            f"Rust workspace scanned ({len(manifests)} Cargo.toml manifest(s), {len(rs_files)} .rs file(s), {unsafe_sites} prod unsafe site(s))."
         )
 
+        if with_clippy:
+            self._run_cargo_clippy(root, result)
         if with_deps_audit:
             self._run_cargo_audit(root, result)
         return result
+
+    def _check_cargo_manifest(self, root: pathlib.Path, manifest: pathlib.Path) -> list[Finding]:
+        findings: list[Finding] = []
+        rel = manifest.relative_to(root).as_posix()
+        try:
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return findings
+
+        dep_tables = [
+            data.get("dependencies", {}),
+            data.get("build-dependencies", {}),
+            data.get("workspace", {}).get("dependencies", {}),
+        ]
+        for table in dep_tables:
+            if not isinstance(table, dict):
+                continue
+            for crate, spec in table.items():
+                if isinstance(spec, str) and spec.strip() == "*":
+                    findings.append(
+                        Finding(
+                            rule_id="RS-SUPPLY-001",
+                            severity="MEDIUM",
+                            language=self.language,
+                            path=rel,
+                            line=1,
+                            message=f"Wildcard '*' version constraint on crate '{crate}'.",
+                            remediation="Pin an explicit SemVer requirement in Cargo.toml and commit Cargo.lock.",
+                        )
+                    )
+                elif isinstance(spec, dict):
+                    if str(spec.get("version", "")).strip() == "*":
+                        findings.append(
+                            Finding(
+                                rule_id="RS-SUPPLY-001",
+                                severity="MEDIUM",
+                                language=self.language,
+                                path=rel,
+                                line=1,
+                                message=f"Wildcard '*' version constraint on crate '{crate}'.",
+                                remediation="Pin an explicit SemVer requirement in Cargo.toml.",
+                            )
+                        )
+                    if "git" in spec and "rev" not in spec:
+                        findings.append(
+                            Finding(
+                                rule_id="RS-SUPPLY-001",
+                                severity="MEDIUM",
+                                language=self.language,
+                                path=rel,
+                                line=1,
+                                message=f"Git dependency '{crate}' is not pinned to an immutable 'rev' commit SHA.",
+                                remediation="Specify `rev = \"<40-char-commit-sha>\"` on Cargo git dependencies.",
+                            )
+                        )
+        return findings
+
+    def _scan_rs_source(
+        self,
+        rel: str,
+        prod_raw: str,
+        structural: str,
+        cfg: dict[str, Any],
+    ) -> list[Finding]:
+        findings: list[Finding] = []
+        crypto_cfg = cfg["crypto"]
+        approved_kdfs = list(crypto_cfg["approved_kdfs"])
+        pw_kws = list(crypto_cfg["password_identifiers"])
+        cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
+
+        raw_lines = prod_raw.splitlines()
+        st_lines = structural.splitlines()
+        rs_scopes = _compute_rs_fn_scopes(st_lines)
+
+        for idx, st_line in enumerate(st_lines):
+            lineno = idx + 1
+            fn_scope = rs_scopes[idx] if idx < len(rs_scopes) else set()
+
+            # 1. Undocumented unsafe blocks / fns / impls (RS-UNSAFE-001)
+            if UNSAFE_ITEM_RE.search(st_line) and not _has_safety_comment(raw_lines, idx):
+                findings.append(
+                    Finding(
+                        rule_id="RS-UNSAFE-001",
+                        severity="MEDIUM",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="Undocumented `unsafe` block/fn/impl missing a preceding `// SAFETY:` invariant comment.",
+                        remediation="Document why every precondition holds in a `// SAFETY: ...` comment (see clippy::undocumented_unsafe_blocks).",
+                    )
+                )
+
+            # 2. Broken hashes (RS-CRYPTO-001)
+            if RS_BROKEN_HASH_RE.search(st_line):
+                findings.append(
+                    Finding(
+                        rule_id="RS-CRYPTO-001",
+                        severity="HIGH",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="Broken cryptographic hash (MD4/MD5/SHA-1) invoked in Rust code.",
+                        remediation="Use sha2::Sha256 or blake3 for integrity hashes, or argon2 / scrypt for passwords.",
+                    )
+                )
+
+            # 3. Fast hash applied to password material (RS-CRYPTO-002)
+            fm = RS_FAST_HASH_RE.search(st_line)
+            if fm and "Hmac" not in st_line:
+                stmt_window = _rs_stmt_window(st_lines, idx)
+                idents = set(RS_IDENT_RE.findall(stmt_window)) | fn_scope
+                if matches_normalized(idents, pw_kws):
+                    kdfs = ", ".join(approved_kdfs[:4])
+                    findings.append(
+                        Finding(
+                            rule_id="RS-CRYPTO-002",
+                            severity="HIGH",
+                            language=self.language,
+                            path=rel,
+                            line=lineno,
+                            message=f"Fast hash '{fm.group(1)}' applied to password material (Level 2 brute-forceable hash).",
+                            remediation=f"Use a salted slow password KDF crate ({kdfs}, e.g. argon2::Argon2).",
+                        )
+                    )
+
+            # 4. Timing-unsafe secret slice/token comparison (RS-AUTH-004)
+            for cm in RS_COMPARE_RE.finditer(st_line):
+                lhs, rhs = cm.group(1).strip(), cm.group(3).strip()
+                if rhs in ("None", "0", '""', 'b""') or lhs in ("None", "0"):
+                    continue
+                if ".len(" in lhs or ".len(" in rhs or ".is_empty(" in lhs or ".is_empty(" in rhs:
+                    continue
+                cmp_idents = set(RS_IDENT_RE.findall(lhs)) | set(RS_IDENT_RE.findall(rhs))
+                if matches_normalized(cmp_idents, cmp_kws):
+                    findings.append(
+                        Finding(
+                            rule_id="RS-AUTH-004",
+                            severity="MEDIUM",
+                            language=self.language,
+                            path=rel,
+                            line=lineno,
+                            message="Direct '=='/'!=' comparison on secret/signature variable leaks timing side-channels.",
+                            remediation="Compare secret slices in constant time via subtle::ConstantTimeEq (ct_eq) or ring::constant_time::verify_slices_are_equal.",
+                        )
+                    )
+                    break
+
+        return findings
+
+    def _run_cargo_clippy(self, root: pathlib.Path, result: AdapterResult) -> None:
+        cargo_bin = shutil.which("cargo")
+        if not cargo_bin:
+            result.notes.append("cargo clippy skipped (cargo not found on PATH).")
+            return
+        try:
+            proc = subprocess.run(
+                [
+                    cargo_bin,
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--message-format=json",
+                    "--",
+                    "-W",
+                    "clippy::undocumented_unsafe_blocks",
+                    "-W",
+                    "clippy::mem_forget",
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except (OSError, subprocess.SubprocessError):
+            result.notes.append("cargo clippy execution failed.")
+            return
+
+        seen = {(f.path, f.line) for f in result.findings}
+        for raw_line in proc.stdout.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                item = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if item.get("reason") != "compiler-message":
+                continue
+            msg = item.get("message", {})
+            code_obj = msg.get("code") or {}
+            code = str(code_obj.get("code") or "")
+            if not code.startswith("clippy::"):
+                continue
+            spans = msg.get("spans") or []
+            primary = next((s for s in spans if s.get("is_primary")), spans[0] if spans else None)
+            if not primary:
+                continue
+            rel = str(primary.get("file_name", "Cargo.toml"))
+            line = int(primary.get("line_start", 1))
+            if (rel, line) in seen:
+                continue
+            seen.add((rel, line))
+            short_code = code.split("::", 1)[-1].upper()
+            result.findings.append(
+                Finding(
+                    rule_id=f"RS-CLIPPY-{short_code}",
+                    severity="MEDIUM",
+                    language=self.language,
+                    path=rel,
+                    line=line,
+                    message=str(msg.get("message", f"Clippy lint {code}")),
+                    remediation=f"Resolve {code} reported by cargo clippy.",
+                )
+            )
 
     def _run_cargo_audit(self, root: pathlib.Path, result: AdapterResult) -> None:
         cargo_bin = shutil.which("cargo")
