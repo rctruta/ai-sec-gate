@@ -1,0 +1,80 @@
+# Declarative security rule catalog for ai-sec-gate.
+# Loaded at runtime via stdlib tomllib and overridable per target repository
+# under [tool.ai_sec_gate] in pyproject.toml or .ai-sec-gate.toml.
+
+schema_version = 1
+
+[crypto]
+# Fast cryptographic hashes: safe for checksums/HMACs, unsafe for password storage (Level 2).
+fast_hashes = [
+    "md5",
+    "sha1",
+    "sha224",
+    "sha256",
+    "sha384",
+    "sha512",
+    "sha3_256",
+    "sha3_512",
+    "blake2b",
+    "blake2s",
+]
+
+# Broken hashes that should never be used for security purposes (Level 1).
+broken_hashes = ["md4", "md5", "sha1"]
+
+# Approved slow, salted password KDFs (Level 3+).
+approved_kdfs = [
+    "scrypt",
+    "pbkdf2_hmac",
+    "bcrypt",
+    "argon2",
+    "PasswordHasher",
+]
+
+# Identifier substrings indicating password/credential material.
+password_identifiers = [
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "raw_password",
+    "plain_password",
+    "user_password",
+]
+
+# Identifier substrings indicating secret digests/tokens requiring constant-time comparison.
+secret_compare_identifiers = [
+    "digest",
+    "signature",
+    "hmac",
+    "api_key",
+    "auth_token",
+    "secret_token",
+]
+
+[posture]
+sha_pin_length = 40
+ignore_dirs = [
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".gates",
+]
+
+[[probes]]
+id = "python-weak-hash"
+description = "Pre-commit refuses weak cryptographic hash (S324)"
+rel_path = "probe_sec_weak_hash.py"
+# Assembled by prover from parts so no literal finding sits in tracked code.
+kind = "python_md5"
+
+[[probes]]
+id = "secret-home-path"
+description = "Pre-commit secret scanner refuses absolute home-directory path"
+rel_path = "probe_sec_home_path.py"
+kind = "home_path"

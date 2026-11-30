@@ -1,0 +1,311 @@
+"""Python security adapter: semantic crypto/auth AST analyzer + ruff S / pip-audit."""
+from __future__ import annotations
+
+import ast
+import json
+import pathlib
+import shutil
+import subprocess
+from typing import Any
+
+from ai_sec_gate.adapters.base import LanguageAdapter, iter_source_files
+from ai_sec_gate.models import AdapterResult, Finding
+
+TOY_CIPHER_FN_HINTS = ("caesar", "cipher", "encrypt", "obfuscate", "rot13")
+
+
+def _names_in_node(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            names.add(child.id.lower())
+        elif isinstance(child, ast.Attribute):
+            names.add(child.attr.lower())
+        elif isinstance(child, ast.Constant) and isinstance(child.value, (str, bytes)):
+            val = child.value.decode("utf-8", errors="ignore") if isinstance(child.value, bytes) else child.value
+            names.add(val.lower())
+    return names
+
+
+def _matches_any(identifiers: set[str], keywords: list[str]) -> bool:
+    return any(kw in ident for ident in identifiers for kw in keywords)
+
+
+def _has_usedforsecurity_false(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg == "usedforsecurity" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+            return True
+    return False
+
+
+class _SecurityASTVisitor(ast.NodeVisitor):
+    def __init__(self, rel_path: str, cfg: dict[str, Any], *, is_test_file: bool) -> None:
+        self.rel_path = rel_path
+        self.is_test_file = is_test_file
+        crypto = cfg["crypto"]
+        self.fast_hashes: set[str] = {h.lower() for h in crypto["fast_hashes"]}
+        self.broken_hashes: set[str] = {h.lower() for h in crypto["broken_hashes"]}
+        self.approved_kdfs: list[str] = list(crypto["approved_kdfs"])
+        self.pw_keywords: list[str] = [k.lower() for k in crypto["password_identifiers"]]
+        self.secret_cmp_keywords: list[str] = [k.lower() for k in crypto["secret_compare_identifiers"]]
+        self.fn_scope_names: list[set[str]] = []
+        self.fn_names: list[str] = []
+        self.assign_targets: list[set[str]] = []
+        self.findings: list[Finding] = []
+
+    def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        arg_names = {a.arg.lower() for a in node.args.args + node.args.kwonlyargs}
+        arg_names.add(node.name.lower())
+        self.fn_scope_names.append(arg_names)
+        self.fn_names.append(node.name.lower())
+
+        if not self.is_test_file and self._looks_like_toy_cipher(node, arg_names):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-CRYPTO-003",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"Toy character-shift/XOR cipher detected in '{node.name}()' (Level 1 broken encryption).",
+                    remediation="Use authenticated encryption (e.g. cryptography.fernet.Fernet or AESGCM) or a salted KDF for passwords.",
+                )
+            )
+
+        self.generic_visit(node)
+        self.fn_scope_names.pop()
+        self.fn_names.pop()
+
+    visit_FunctionDef = _visit_fn
+    visit_AsyncFunctionDef = _visit_fn
+
+    def _looks_like_toy_cipher(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        arg_names: set[str],
+    ) -> bool:
+        fn_hint = any(h in node.name.lower() for h in TOY_CIPHER_FN_HINTS) or _matches_any(
+            arg_names, self.pw_keywords
+        )
+        if not fn_hint:
+            return False
+        has_ord = False
+        has_mod_or_xor = False
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "ord":
+                has_ord = True
+            if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.Mod, ast.BitXor)):
+                has_mod_or_xor = True
+        return has_ord and has_mod_or_xor
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        targets: set[str] = set()
+        for t in node.targets:
+            targets.update(_names_in_node(t))
+        self.assign_targets.append(targets)
+        self.generic_visit(node)
+        self.assign_targets.pop()
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func_name = self._resolve_hash_call(node)
+        if func_name and not self.is_test_file:
+            self._check_hash_call(node, func_name)
+        self.generic_visit(node)
+
+    def _resolve_hash_call(self, node: ast.Call) -> str | None:
+        # Matches hashlib.sha256(...), sha256(...), or hashlib.new("sha256", ...)
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr.lower()
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "hmac":
+                return None
+            if attr in self.fast_hashes:
+                return attr
+            if attr == "new" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                alg = node.args[0].value.lower().replace("-", "_")
+                if alg in self.fast_hashes or alg in self.broken_hashes:
+                    return alg
+        elif isinstance(node.func, ast.Name):
+            name = node.func.id.lower()
+            if name in self.fast_hashes:
+                return name
+        return None
+
+    def _check_hash_call(self, node: ast.Call, alg: str) -> None:
+        if alg in self.broken_hashes and not _has_usedforsecurity_false(node):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-CRYPTO-001",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"Broken cryptographic hash '{alg}' used without usedforsecurity=False.",
+                    remediation="Use sha256/blake2b for integrity checksums, or scrypt/bcrypt/argon2 for passwords.",
+                )
+            )
+            return
+
+        call_names = set()
+        for arg in node.args:
+            call_names.update(_names_in_node(arg))
+        scope_names = set(call_names)
+        if self.fn_scope_names:
+            scope_names.update(self.fn_scope_names[-1])
+        if self.assign_targets:
+            scope_names.update(self.assign_targets[-1])
+
+        if _matches_any(scope_names, self.pw_keywords):
+            kdfs = ", ".join(self.approved_kdfs[:4])
+            self.findings.append(
+                Finding(
+                    rule_id="PY-CRYPTO-002",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"Fast hash '{alg}' applied to password material (Level 2 brute-forceable hash).",
+                    remediation=f"Use a salted, slow password KDF ({kdfs}) and test that hashing the same password twice yields distinct digests.",
+                )
+            )
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        if not self.is_test_file and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            right = node.comparators[0]
+            if not (isinstance(right, ast.Constant) and right.value in (None, "", b"")):
+                lhs_names = {n.id.lower() for n in ast.walk(node.left) if isinstance(n, ast.Name)}
+                rhs_names = {n.id.lower() for n in ast.walk(right) if isinstance(n, ast.Name)}
+                if _matches_any(lhs_names | rhs_names, self.secret_cmp_keywords):
+                    self.findings.append(
+                        Finding(
+                            rule_id="PY-AUTH-004",
+                            severity="MEDIUM",
+                            language="python",
+                            path=self.rel_path,
+                            line=node.lineno,
+                            message="Direct '=='/'!=' comparison on secret/digest variable leaks timing side-channels.",
+                            remediation="Compare digests, signatures, and tokens with hmac.compare_digest(a, b).",
+                        )
+                    )
+        self.generic_visit(node)
+
+
+class PythonAdapter(LanguageAdapter):
+    language = "python"
+
+    def detect(self, root: pathlib.Path) -> bool:
+        if (root / "pyproject.toml").is_file() or (root / "setup.py").is_file():
+            return True
+        return any(root.glob("*.py")) or any((root / "src").glob("**/*.py"))
+
+    def scan(
+        self,
+        root: pathlib.Path,
+        cfg: dict[str, Any],
+        *,
+        with_deps_audit: bool = False,
+    ) -> AdapterResult:
+        ignore_dirs = set(cfg["posture"]["ignore_dirs"])
+        py_files = iter_source_files(root, (".py",), ignore_dirs)
+        result = AdapterResult(language=self.language, detected=True, files_scanned=len(py_files))
+
+        for path in py_files:
+            rel = path.relative_to(root).as_posix()
+            is_test = rel.startswith("tests/") or "/tests/" in rel or path.name.startswith("test_")
+            try:
+                source = path.read_text(encoding="utf-8", errors="ignore")
+                tree = ast.parse(source, filename=rel)
+            except (OSError, SyntaxError):
+                continue
+            visitor = _SecurityASTVisitor(rel, cfg, is_test_file=is_test)
+            visitor.visit(tree)
+            result.findings.extend(visitor.findings)
+
+        self._run_ruff_bandit(root, result)
+        if with_deps_audit:
+            self._run_pip_audit(root, result)
+        return result
+
+    def _run_ruff_bandit(self, root: pathlib.Path, result: AdapterResult) -> None:
+        ruff_bin = shutil.which("ruff")
+        if not ruff_bin:
+            result.notes.append("ruff not found on PATH; external S-rule scan skipped.")
+            return
+        try:
+            proc = subprocess.run(
+                [ruff_bin, "check", "--select", "S", "--ignore", "S101,S603,S607", "--output-format", "json", "."],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            items = json.loads(proc.stdout) if proc.stdout.strip() else []
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            result.notes.append("ruff S-rule scan failed to parse output.")
+            return
+
+        seen_lines = {(f.path, f.line) for f in result.findings}
+        for item in items:
+            raw_file = item.get("filename", "")
+            try:
+                rel = pathlib.Path(raw_file).resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel = raw_file
+            line = int(item.get("location", {}).get("row", 1))
+            if (rel, line) in seen_lines:
+                continue
+            code = item.get("code") or "RUFF-S"
+            result.findings.append(
+                Finding(
+                    rule_id=f"RUFF-{code}",
+                    severity="MEDIUM",
+                    language="python",
+                    path=rel,
+                    line=line,
+                    message=item.get("message", "Ruff Bandit security finding"),
+                    remediation="Resolve the insecure construct flagged by Ruff flake8-bandit.",
+                )
+            )
+
+    def _run_pip_audit(self, root: pathlib.Path, result: AdapterResult) -> None:
+        uv_bin = shutil.which("uv")
+        uvx_bin = shutil.which("uvx")
+        venv_py = root / ".venv" / "bin" / "python"
+        if not (uv_bin and uvx_bin and venv_py.is_file()):
+            result.notes.append("pip-audit skipped (requires uv, uvx, and target .venv).")
+            return
+        try:
+            frozen = subprocess.run(
+                [uv_bin, "pip", "freeze", "--python", str(venv_py)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            audit = subprocess.run(
+                [uvx_bin, "pip-audit", "--no-deps", "--disable-pip", "--format", "json", "-r", "-"],
+                input=frozen.stdout,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            data = json.loads(audit.stdout) if audit.stdout.strip() else {}
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            result.notes.append("pip-audit execution failed.")
+            return
+
+        for dep in data.get("dependencies", []):
+            for vuln in dep.get("vulns", []):
+                vid = vuln.get("id", "CVE-UNKNOWN")
+                fix_vers = ", ".join(vuln.get("fix_versions", [])) or "latest patched release"
+                result.findings.append(
+                    Finding(
+                        rule_id=f"PY-DEP-{vid}",
+                        severity="HIGH",
+                        language="python",
+                        path="pyproject.toml",
+                        line=1,
+                        message=f"Vulnerable dependency {dep.get('name')}=={dep.get('version')} ({vid}).",
+                        remediation=f"Upgrade {dep.get('name')} to {fix_vers}.",
+                    )
+                )

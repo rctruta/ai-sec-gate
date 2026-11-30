@@ -1,0 +1,107 @@
+"""Command-line entrypoint for ai-sec-gate."""
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+
+from ai_sec_gate import __version__
+from ai_sec_gate.models import SecurityReport
+from ai_sec_gate.runner import evaluate_repository
+
+
+def _format_text(report: SecurityReport) -> str:
+    lines: list[str] = [
+        f"ai-sec-gate report: {report.target}",
+        f"Maturity: Level {int(report.level)} ({report.level.name})",
+        "",
+        "Posture checks:",
+    ]
+    for p in report.posture:
+        mark = "PASS" if p.passed else "FAIL"
+        lines.append(f"  [{mark}] {p.check_id} (L{p.required_for_level}): {p.detail}")
+
+    detected = [a for a in report.adapters if a.detected]
+    if detected:
+        lines.append("")
+        lines.append("Language adapters:")
+        for a in detected:
+            lines.append(f"  - {a.language}: {a.files_scanned} file(s) scanned, {len(a.findings)} finding(s)")
+            for note in a.notes:
+                lines.append(f"      note: {note}")
+
+    if report.findings:
+        lines.append("")
+        lines.append(f"Findings ({len(report.findings)}):")
+        for f in report.findings:
+            lines.append(f"  [{f.severity}] {f.rule_id} {f.path}:{f.line} — {f.message}")
+            lines.append(f"      fix: {f.remediation}")
+
+    if report.probes:
+        lines.append("")
+        lines.append("Active hook probes:")
+        for pr in report.probes:
+            mark = "BLOCKED" if pr.blocked else "MISSED"
+            lines.append(f"  [{mark}] {pr.probe_id}: {pr.description} ({pr.detail})")
+
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ai-sec-gate",
+        description="Verify repository security posture, crypto/auth AST invariants, and active hook enforcement.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    sub = parser.add_subparsers(dest="command")
+
+    check_p = sub.add_parser("check", help="Scan code, evaluate security posture, and compute Level 1-4 score.")
+    check_p.add_argument("path", nargs="?", default=".", help="Target repository path (default: current directory).")
+    check_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
+    check_p.add_argument("--min-level", type=int, choices=(1, 2, 3, 4), default=3, help="Minimum required maturity level (default: 3).")
+    check_p.add_argument("--with-deps-audit", action="store_true", help="Run ecosystem dependency vulnerability audits.")
+    check_p.add_argument("--prove", action="store_true", help="Also run isolated red-team hook probes (required to reach Level 4).")
+
+    prove_p = sub.add_parser("prove", help="Clone target into a temp workspace and prove its hooks block planted flaws.")
+    prove_p.add_argument("path", nargs="?", default=".", help="Target git repository path.")
+    prove_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if not args_list or (args_list[0] not in ("check", "prove", "-h", "--help", "--version")):
+        args_list = ["check", *args_list]
+
+    parser = build_parser()
+    args = parser.parse_args(args_list)
+
+    target = pathlib.Path(args.path)
+    if not target.exists():
+        print(f"Error: target path '{target}' does not exist.", file=sys.stderr)
+        return 2
+
+    if args.command == "prove":
+        report = evaluate_repository(target, run_probes=True)
+        min_ok = bool(report.probes) and all(p.blocked for p in report.probes) and len(report.findings) == 0
+    else:
+        report = evaluate_repository(
+            target,
+            with_deps_audit=args.with_deps_audit,
+            run_probes=args.prove,
+        )
+        min_ok = int(report.level) >= args.min_level and len(report.findings) == 0
+
+    if args.format == "json":
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(_format_text(report))
+
+    return 0 if min_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,13 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "ai-sec-gate"
 version = "0.1.0"
+description = "Language-extensible security posture verifier, semantic crypto/auth AST scanner, and active hook prover."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Ramona C. Truta" },
+]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.scripts]
+ai-sec-gate = "ai_sec_gate.cli:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_sec_gate"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
