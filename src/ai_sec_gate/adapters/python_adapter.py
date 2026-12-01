@@ -4,8 +4,11 @@ from __future__ import annotations
 import ast
 import json
 import pathlib
+import re
 import shutil
 import subprocess
+import tempfile
+import tomllib
 from typing import Any
 
 from ai_sec_gate.adapters.base import LanguageAdapter, iter_source_files
@@ -189,6 +192,49 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+PRECOMMIT_RUFF_RE = re.compile(r"^\s*-\s*id:\s*ruff(?:-check)?\b", re.MULTILINE)
+
+
+def _has_s_rule(selected: Any) -> bool:
+    if not isinstance(selected, list):
+        return False
+    return any(rule == "ALL" or str(rule).startswith("S") for rule in selected)
+
+
+def _ruff_s_wired_in_precommit(root: pathlib.Path) -> bool:
+    """Return True if .pre-commit-config.yaml runs ruff-check and Ruff config selects 'S'."""
+    pre_commit = root / ".pre-commit-config.yaml"
+    if not pre_commit.is_file():
+        return False
+    try:
+        pc_text = pre_commit.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if not PRECOMMIT_RUFF_RE.search(pc_text):
+        return False
+
+    ruff_toml = root / "ruff.toml"
+    if ruff_toml.is_file():
+        try:
+            data = tomllib.loads(ruff_toml.read_text(encoding="utf-8"))
+            if _has_s_rule(data.get("lint", {}).get("select")) or _has_s_rule(data.get("select")):
+                return True
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            ruff_cfg = data.get("tool", {}).get("ruff", {})
+            if _has_s_rule(ruff_cfg.get("lint", {}).get("select")) or _has_s_rule(ruff_cfg.get("select")):
+                return True
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    return False
+
+
 class PythonAdapter(LanguageAdapter):
     language = "python"
 
@@ -204,6 +250,7 @@ class PythonAdapter(LanguageAdapter):
         *,
         with_deps_audit: bool = False,
         with_clippy: bool = False,
+        no_external_sast: bool = False,
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
         py_files = iter_source_files(root, (".py",), ignore_dirs)
@@ -221,7 +268,13 @@ class PythonAdapter(LanguageAdapter):
             visitor.visit(tree)
             result.findings.extend(visitor.findings)
 
-        self._run_ruff_bandit(root, result)
+        if no_external_sast:
+            result.notes.append("External ruff S-scan skipped (--no-external-sast).")
+        elif _ruff_s_wired_in_precommit(root):
+            result.notes.append("External ruff S-scan skipped (already enforced via ruff-check + 'S' in pre-commit).")
+        else:
+            self._run_ruff_bandit(root, result)
+
         if with_deps_audit:
             self._run_pip_audit(root, result)
         return result
@@ -274,25 +327,88 @@ class PythonAdapter(LanguageAdapter):
         if not (uv_bin and uvx_bin and venv_py.is_file()):
             result.notes.append("pip-audit skipped (requires uv, uvx, and target .venv).")
             return
+
+        req_path: pathlib.Path | None = None
         try:
             frozen = subprocess.run(
-                [uv_bin, "pip", "freeze", "--python", str(venv_py)],
+                [uv_bin, "pip", "freeze", "--exclude-editable", "--python", str(venv_py)],
                 cwd=root,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
+            if frozen.returncode != 0:
+                err_msg = (frozen.stderr or frozen.stdout).strip()[:200]
+                result.findings.append(
+                    Finding(
+                        rule_id="PY-DEP-AUDIT-ERR",
+                        severity="HIGH",
+                        language="python",
+                        path="pyproject.toml",
+                        line=1,
+                        message=f"uv pip freeze failed: {err_msg or 'non-zero exit'}.",
+                        remediation="Inspect target .venv and `uv pip freeze` output.",
+                    )
+                )
+                return
+
+            pinned_reqs = [
+                ln
+                for ln in frozen.stdout.splitlines()
+                if ln.strip() and not ln.lstrip().startswith(("#", "-e ")) and " @ file://" not in ln
+            ]
+            if not pinned_reqs:
+                result.notes.append("pip-audit: 0 third-party packages installed in .venv.")
+                return
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                prefix="ai-sec-gate-reqs-",
+                suffix=".txt",
+                encoding="utf-8",
+                delete=False,
+            ) as tmp_req:
+                tmp_req.write("\n".join(pinned_reqs) + "\n")
+                req_path = pathlib.Path(tmp_req.name)
+
             audit = subprocess.run(
-                [uvx_bin, "pip-audit", "--no-deps", "--disable-pip", "--format", "json", "-r", "-"],
-                input=frozen.stdout,
+                [uvx_bin, "pip-audit", "--no-deps", "--disable-pip", "--format", "json", "-r", str(req_path)],
                 cwd=root,
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
             data = json.loads(audit.stdout) if audit.stdout.strip() else {}
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-            result.notes.append("pip-audit execution failed.")
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            result.findings.append(
+                Finding(
+                    rule_id="PY-DEP-AUDIT-ERR",
+                    severity="HIGH",
+                    language="python",
+                    path="pyproject.toml",
+                    line=1,
+                    message=f"pip-audit failed to execute or returned invalid JSON ({exc}).",
+                    remediation="Ensure uvx and network/advisory DB access are available when running --with-deps-audit.",
+                )
+            )
+            return
+        finally:
+            if req_path is not None and req_path.exists():
+                req_path.unlink(missing_ok=True)
+
+        if audit.returncode != 0 and "dependencies" not in data:
+            err_tail = (audit.stderr or audit.stdout).strip()[:240]
+            result.findings.append(
+                Finding(
+                    rule_id="PY-DEP-AUDIT-ERR",
+                    severity="HIGH",
+                    language="python",
+                    path="pyproject.toml",
+                    line=1,
+                    message=f"pip-audit exited {audit.returncode} without results: {err_tail}",
+                    remediation="Inspect `uv pip freeze` and `uvx pip-audit` output for environment errors.",
+                )
+            )
             return
 
         for dep in data.get("dependencies", []):

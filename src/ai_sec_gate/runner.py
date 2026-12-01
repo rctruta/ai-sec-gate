@@ -51,6 +51,7 @@ def evaluate_repository(
     *,
     with_deps_audit: bool = False,
     with_clippy: bool = False,
+    no_external_sast: bool = False,
     run_probes: bool = False,
 ) -> SecurityReport:
     root = target.resolve()
@@ -67,6 +68,7 @@ def evaluate_repository(
                     cfg,
                     with_deps_audit=with_deps_audit,
                     with_clippy=with_clippy,
+                    no_external_sast=no_external_sast,
                 )
             )
 

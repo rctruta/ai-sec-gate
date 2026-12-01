@@ -159,6 +159,7 @@ class RustAdapter(LanguageAdapter):
         *,
         with_deps_audit: bool = False,
         with_clippy: bool = False,
+        no_external_sast: bool = False,
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
         rs_files = iter_source_files(root, (".rs",), ignore_dirs)
