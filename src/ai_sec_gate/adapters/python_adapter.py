@@ -7,6 +7,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import tomllib
 from typing import Any
 
@@ -326,24 +327,59 @@ class PythonAdapter(LanguageAdapter):
         if not (uv_bin and uvx_bin and venv_py.is_file()):
             result.notes.append("pip-audit skipped (requires uv, uvx, and target .venv).")
             return
+
+        req_path: pathlib.Path | None = None
         try:
             frozen = subprocess.run(
-                [uv_bin, "pip", "freeze", "--python", str(venv_py)],
+                [uv_bin, "pip", "freeze", "--exclude-editable", "--python", str(venv_py)],
                 cwd=root,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
+            if frozen.returncode != 0:
+                err_msg = (frozen.stderr or frozen.stdout).strip()[:200]
+                result.findings.append(
+                    Finding(
+                        rule_id="PY-DEP-AUDIT-ERR",
+                        severity="HIGH",
+                        language="python",
+                        path="pyproject.toml",
+                        line=1,
+                        message=f"uv pip freeze failed: {err_msg or 'non-zero exit'}.",
+                        remediation="Inspect target .venv and `uv pip freeze` output.",
+                    )
+                )
+                return
+
+            pinned_reqs = [
+                ln
+                for ln in frozen.stdout.splitlines()
+                if ln.strip() and not ln.lstrip().startswith(("#", "-e ")) and " @ file://" not in ln
+            ]
+            if not pinned_reqs:
+                result.notes.append("pip-audit: 0 third-party packages installed in .venv.")
+                return
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                prefix="ai-sec-gate-reqs-",
+                suffix=".txt",
+                encoding="utf-8",
+                delete=False,
+            ) as tmp_req:
+                tmp_req.write("\n".join(pinned_reqs) + "\n")
+                req_path = pathlib.Path(tmp_req.name)
+
             audit = subprocess.run(
-                [uvx_bin, "pip-audit", "--no-deps", "--disable-pip", "--format", "json", "-r", "-"],
-                input=frozen.stdout,
+                [uvx_bin, "pip-audit", "--no-deps", "--disable-pip", "--format", "json", "-r", str(req_path)],
                 cwd=root,
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
             data = json.loads(audit.stdout) if audit.stdout.strip() else {}
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
             result.findings.append(
                 Finding(
                     rule_id="PY-DEP-AUDIT-ERR",
@@ -351,13 +387,17 @@ class PythonAdapter(LanguageAdapter):
                     language="python",
                     path="pyproject.toml",
                     line=1,
-                    message="pip-audit failed to execute or returned invalid JSON.",
+                    message=f"pip-audit failed to execute or returned invalid JSON ({exc}).",
                     remediation="Ensure uvx and network/advisory DB access are available when running --with-deps-audit.",
                 )
             )
             return
+        finally:
+            if req_path is not None and req_path.exists():
+                req_path.unlink(missing_ok=True)
 
-        if (frozen.returncode != 0 or audit.returncode != 0) and "dependencies" not in data:
+        if audit.returncode != 0 and "dependencies" not in data:
+            err_tail = (audit.stderr or audit.stdout).strip()[:240]
             result.findings.append(
                 Finding(
                     rule_id="PY-DEP-AUDIT-ERR",
@@ -365,7 +405,7 @@ class PythonAdapter(LanguageAdapter):
                     language="python",
                     path="pyproject.toml",
                     line=1,
-                    message="pip-audit exited non-zero without producing dependency results.",
+                    message=f"pip-audit exited {audit.returncode} without results: {err_tail}",
                     remediation="Inspect `uv pip freeze` and `uvx pip-audit` output for environment errors.",
                 )
             )

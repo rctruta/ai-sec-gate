@@ -382,6 +382,44 @@ def test_skips_duplicate_ruff_when_precommit_wired_and_runs_otherwise(tmp_path: 
     assert not any(f.rule_id.startswith("RUFF-") for f in py_dedup.findings)
 
 
+def test_pip_audit_filters_local_file_urls_and_uses_real_temp_file(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _init_minimal_py_repo(tmp_path, "def ok() -> int:\n    return 1\n")
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").write_text("", encoding="utf-8")
+
+    captured_reqs: list[str] = []
+
+    def fake_which(cmd: str) -> str:
+        return f"/usr/bin/{cmd}"
+
+    def fake_run(cmd: list[str], **kwargs):
+        if "freeze" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="ai-sec-gate @ file:///tmp/repo\n-e file:///tmp/other\npytest==9.2.0\npackaging==26.4\n",
+                stderr="",
+            )
+        req_idx = cmd.index("-r") + 1
+        req_file = pathlib.Path(cmd[req_idx])
+        assert req_file.name != "-" and req_file.is_file()
+        captured_reqs.append(req_file.read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"dependencies": [{"name": "pytest", "version": "9.2.0", "vulns": []}], "fixes": []}),
+            stderr="",
+        )
+
+    monkeypatch.setattr("ai_sec_gate.adapters.python_adapter.shutil.which", fake_which)
+    monkeypatch.setattr("ai_sec_gate.adapters.python_adapter.subprocess.run", fake_run)
+
+    report = evaluate_repository(tmp_path, with_deps_audit=True, no_external_sast=True)
+    assert report.findings == []
+    assert captured_reqs == ["pytest==9.2.0\npackaging==26.4\n"]
+
+
 def test_dogfood_self_achieves_level3_and_cli_json(capsys) -> None:
     rc = main(["check", str(REPO_ROOT), "--min-level", "3", "--format", "json"])
     out = capsys.readouterr().out
