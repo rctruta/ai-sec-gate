@@ -22,37 +22,57 @@ IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
 HASH_CALL_RE = re.compile(
     r"(?:\bcreateHash|\bsubtle\.digest)\s*\(\s*['\"`]([A-Za-z0-9_-]+)['\"`]"
 )
+# Bounded, non-nested quantifiers prevent polynomial backtracking on long/minified lines.
 FN_HEADER_RE = re.compile(
-    r"(?:\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)"
-    r"|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*(?::[^=]+)?=>"
-    r"|(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*(?::[^{;]+)?\{)"
+    r"(?:\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]{0,240})\)"
+    r"|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^()]{0,240})\)\s*(?::[^=;\n]{0,120})?=>"
+    r"|(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]{0,240})\)\s*(?::[^{;()\n]{0,120})?\{)"
 )
 MATH_RANDOM_RE = re.compile(r"\bMath\s*\.\s*random\s*\(")
-COMPARE_RE = re.compile(r"([^=!;,\n]+?)\s*(===|!==|==|!=)\s*([^=;\n]+)")
+JS_EQ_OP_RE = re.compile(r"(?<![=!<>])(?:===|!==|==|!=)(?!=)")
+EXPR_SPLIT_LEFT_RE = re.compile(r"[;,({?&|:\n]")
+EXPR_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
 EXEC_DANGER_RE = re.compile(r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bshell\s*:\s*true\b)")
 TLS_BYPASS_PROP_RE = re.compile(r"\brejectUnauthorized\s*:\s*false\b")
 TLS_BYPASS_ENV_RE = re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"`]?0['\"`]?")
 
 NULLISH_TOKENS = {"null", "undefined", "true", "false", "0", "''", '""', "``"}
 CONTROL_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "typeof", "export", "async", "function"}
+MINIFIED_SUFFIXES = (".min.js", ".min.mjs", ".min.cjs", ".bundle.js")
+MAX_SCOPE_LINE_LEN = 2000
 
 
-def _is_js_test_file(rel: str, name: str) -> bool:
+def _is_js_test_or_minified(rel: str, name: str) -> bool:
     parts = rel.split("/")
     if any(seg in ("test", "tests", "__tests__", "__mocks__") for seg in parts[:-1]):
         return True
     lower = name.lower()
+    if lower.endswith(MINIFIED_SUFFIXES):
+        return True
     return any(tok in lower for tok in (".test.", ".spec.", "_test."))
 
 
 def _stmt_window(st_lines: list[str], idx: int) -> str:
     """Extract current JS statement without crossing `;` or `}` into unrelated declarations."""
+    if len(st_lines[idx]) > MAX_SCOPE_LINE_LEN:
+        return st_lines[idx][:MAX_SCOPE_LINE_LEN]
     parts: list[str] = []
-    if idx > 0 and not st_lines[idx - 1].rstrip().endswith((";", "{", "}")) and st_lines[idx - 1].strip():
+    if (
+        idx > 0
+        and len(st_lines[idx - 1]) <= MAX_SCOPE_LINE_LEN
+        and not st_lines[idx - 1].rstrip().endswith((";", "{", "}"))
+        and st_lines[idx - 1].strip()
+    ):
         parts.append(st_lines[idx - 1])
     parts.append(st_lines[idx])
     cur = idx
-    while cur + 1 < len(st_lines) and cur < idx + 3 and ";" not in st_lines[cur] and "}" not in st_lines[cur]:
+    while (
+        cur + 1 < len(st_lines)
+        and cur < idx + 3
+        and ";" not in st_lines[cur]
+        and "}" not in st_lines[cur]
+        and len(st_lines[cur + 1]) <= MAX_SCOPE_LINE_LEN
+    ):
         cur += 1
         parts.append(st_lines[cur])
     return "\n".join(parts)
@@ -66,13 +86,14 @@ def _compute_line_fn_scopes(st_lines: list[str]) -> list[set[str]]:
     pending_fn_idents: set[str] | None = None
 
     for line in st_lines:
-        m = FN_HEADER_RE.search(line)
-        if m and m.group(1) not in CONTROL_KEYWORDS and m.group(5) not in CONTROL_KEYWORDS:
-            fn_idents: set[str] = set()
-            for grp in m.groups():
-                if grp:
-                    fn_idents.update(tok for tok in IDENT_RE.findall(grp) if tok not in CONTROL_KEYWORDS)
-            pending_fn_idents = fn_idents
+        if len(line) <= MAX_SCOPE_LINE_LEN and "(" in line and ("function" in line or "=>" in line or "{" in line):
+            m = FN_HEADER_RE.search(line)
+            if m and m.group(1) not in CONTROL_KEYWORDS and m.group(5) not in CONTROL_KEYWORDS:
+                fn_idents: set[str] = set()
+                for grp in m.groups():
+                    if grp:
+                        fn_idents.update(tok for tok in IDENT_RE.findall(grp) if tok not in CONTROL_KEYWORDS)
+                pending_fn_idents = fn_idents
 
         for ch in line:
             if ch == "{":
@@ -128,15 +149,22 @@ class JavaScriptAdapter(LanguageAdapter):
                 )
             )
 
+        skipped_minified = 0
         for path in js_files:
             rel = path.relative_to(root).as_posix()
-            if _is_js_test_file(rel, path.name):
+            if _is_js_test_or_minified(rel, path.name):
                 continue
             try:
                 raw = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
+            if len(raw) > 65_536 and (len(raw) // max(1, raw.count("\n") + 1)) > 500:
+                skipped_minified += 1
+                continue
             result.findings.extend(self._scan_js_source(rel, raw, cfg))
+
+        if skipped_minified:
+            result.notes.append(f"Skipped {skipped_minified} minified/bundled JS artifact(s).")
 
         if with_deps_audit:
             self._run_js_audit(root, result)
@@ -164,42 +192,43 @@ class JavaScriptAdapter(LanguageAdapter):
             fn_scope = line_scopes[idx] if idx < len(line_scopes) else set()
 
             # 1. Hash primitives (JS-CRYPTO-001 broken hash, JS-CRYPTO-002 fast password hash)
-            for hm in HASH_CALL_RE.finditer(nc_line):
-                alg_raw = hm.group(1)
-                alg_norm = normalize_ident(alg_raw)
-                if alg_norm in broken_hashes:
-                    findings.append(
-                        Finding(
-                            rule_id="JS-CRYPTO-001",
-                            severity="HIGH",
-                            language=self.language,
-                            path=rel,
-                            line=lineno,
-                            message=f"Broken cryptographic hash '{alg_raw}' used in JS/TS.",
-                            remediation="Use SHA-256 for checksums or crypto.scrypt / argon2 / bcrypt for passwords.",
-                        )
-                    )
-                    continue
-
-                if alg_norm in fast_hashes and "createHmac" not in st_line:
-                    stmt = _stmt_window(st_lines, idx)
-                    local_idents = set(IDENT_RE.findall(stmt)) | fn_scope
-                    if matches_normalized(local_idents, pw_kws):
-                        kdfs = ", ".join(approved_kdfs[:4])
+            if "createHash" in nc_line or "digest" in nc_line:
+                for hm in HASH_CALL_RE.finditer(nc_line):
+                    alg_raw = hm.group(1)
+                    alg_norm = normalize_ident(alg_raw)
+                    if alg_norm in broken_hashes:
                         findings.append(
                             Finding(
-                                rule_id="JS-CRYPTO-002",
+                                rule_id="JS-CRYPTO-001",
                                 severity="HIGH",
                                 language=self.language,
                                 path=rel,
                                 line=lineno,
-                                message=f"Fast hash '{alg_raw}' applied to password material (Level 2 brute-forceable hash).",
-                                remediation=f"Use a salted slow KDF ({kdfs}, e.g. crypto.scrypt) instead of plain SHA.",
+                                message=f"Broken cryptographic hash '{alg_raw}' used in JS/TS.",
+                                remediation="Use SHA-256 for checksums or crypto.scrypt / argon2 / bcrypt for passwords.",
                             )
                         )
+                        continue
+
+                    if alg_norm in fast_hashes and "createHmac" not in st_line:
+                        stmt = _stmt_window(st_lines, idx)
+                        local_idents = set(IDENT_RE.findall(stmt)) | fn_scope
+                        if matches_normalized(local_idents, pw_kws):
+                            kdfs = ", ".join(approved_kdfs[:4])
+                            findings.append(
+                                Finding(
+                                    rule_id="JS-CRYPTO-002",
+                                    severity="HIGH",
+                                    language=self.language,
+                                    path=rel,
+                                    line=lineno,
+                                    message=f"Fast hash '{alg_raw}' applied to password material (Level 2 brute-forceable hash).",
+                                    remediation=f"Use a salted slow KDF ({kdfs}, e.g. crypto.scrypt) instead of plain SHA.",
+                                )
+                            )
 
             # 2. Math.random() on secrets/tokens/nonces (JS-RAND-001)
-            if MATH_RANDOM_RE.search(st_line):
+            if "random" in st_line and "Math" in st_line and MATH_RANDOM_RE.search(st_line):
                 rand_idents = set(IDENT_RE.findall(_stmt_window(st_lines, idx))) | fn_scope
                 if matches_normalized(rand_idents, rand_kws):
                     findings.append(
@@ -214,33 +243,36 @@ class JavaScriptAdapter(LanguageAdapter):
                         )
                     )
 
-            # 3. Timing-unsafe secret comparison (JS-AUTH-004)
-            for cm in COMPARE_RE.finditer(st_line):
-                lhs, rhs = cm.group(1).strip(), cm.group(3).strip()
-                if lhs in NULLISH_TOKENS or rhs in NULLISH_TOKENS:
-                    continue
-                if ".length" in lhs or ".length" in rhs or "typeof " in lhs or "typeof " in rhs:
-                    continue
-                nc_cm = COMPARE_RE.search(nc_line)
-                if nc_cm and (nc_cm.group(1).strip() in NULLISH_TOKENS or nc_cm.group(3).strip() in NULLISH_TOKENS):
-                    continue
-                cmp_idents = set(IDENT_RE.findall(lhs)) | set(IDENT_RE.findall(rhs))
-                if matches_normalized(cmp_idents, cmp_kws):
-                    findings.append(
-                        Finding(
-                            rule_id="JS-AUTH-004",
-                            severity="MEDIUM",
-                            language=self.language,
-                            path=rel,
-                            line=lineno,
-                            message="Direct equality comparison on secret/digest variable leaks timing side-channels.",
-                            remediation="Compare digests, signatures, and tokens with crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b)).",
+            # 3. Timing-unsafe secret comparison (JS-AUTH-004) — O(N) operator-anchored scan
+            if "==" in st_line or "!=" in st_line:
+                for cm in JS_EQ_OP_RE.finditer(st_line):
+                    lhs = EXPR_SPLIT_LEFT_RE.split(st_line[max(0, cm.start() - 120) : cm.start()])[-1].strip()
+                    rhs = EXPR_SPLIT_RIGHT_RE.split(st_line[cm.end() : cm.end() + 120])[0].strip()
+                    if not lhs or not rhs or lhs in NULLISH_TOKENS or rhs in NULLISH_TOKENS:
+                        continue
+                    if ".length" in lhs or ".length" in rhs or "typeof " in lhs or "typeof " in rhs:
+                        continue
+                    nc_lhs = EXPR_SPLIT_LEFT_RE.split(nc_line[max(0, cm.start() - 120) : cm.start()])[-1].strip()
+                    nc_rhs = EXPR_SPLIT_RIGHT_RE.split(nc_line[cm.end() : cm.end() + 120])[0].strip()
+                    if nc_lhs in NULLISH_TOKENS or nc_rhs in NULLISH_TOKENS:
+                        continue
+                    cmp_idents = set(IDENT_RE.findall(lhs)) | set(IDENT_RE.findall(rhs))
+                    if matches_normalized(cmp_idents, cmp_kws):
+                        findings.append(
+                            Finding(
+                                rule_id="JS-AUTH-004",
+                                severity="MEDIUM",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message="Direct equality comparison on secret/digest variable leaks timing side-channels.",
+                                remediation="Compare digests, signatures, and tokens with crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b)).",
+                            )
                         )
-                    )
-                    break
+                        break
 
             # 4. Dynamic execution / shell=true (JS-EXEC-001)
-            if EXEC_DANGER_RE.search(st_line):
+            if ("eval" in st_line or "Function" in st_line or "shell" in st_line) and EXEC_DANGER_RE.search(st_line):
                 findings.append(
                     Finding(
                         rule_id="JS-EXEC-001",
@@ -254,7 +286,10 @@ class JavaScriptAdapter(LanguageAdapter):
                 )
 
             # 5. TLS verification bypass (JS-TLS-001)
-            if TLS_BYPASS_PROP_RE.search(st_line) or TLS_BYPASS_ENV_RE.search(nc_line):
+            if (
+                ("rejectUnauthorized" in st_line and TLS_BYPASS_PROP_RE.search(st_line))
+                or ("NODE_TLS_REJECT_UNAUTHORIZED" in nc_line and TLS_BYPASS_ENV_RE.search(nc_line))
+            ):
                 findings.append(
                     Finding(
                         rule_id="JS-TLS-001",

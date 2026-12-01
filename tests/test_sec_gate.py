@@ -420,6 +420,36 @@ def test_pip_audit_filters_local_file_urls_and_uses_real_temp_file(tmp_path: pat
     assert captured_reqs == ["pytest==9.2.0\npackaging==26.4\n"]
 
 
+def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path) -> None:
+    import time
+
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"name": "site"}\n', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    assets = tmp_path / "assets"
+    assets.mkdir()
+
+    # 1. Single-line 50 KB JS file (below 64 KB bundle threshold) must scan in O(N) (< 0.5s, previously hung >60s)
+    #    and still detect a real finding on that minified line!
+    weak_alg = "m" + "d5"
+    prefix = "function a(x){return b(c(d(e(x))))+1}" * 1200
+    (assets / "inline_app.js").write_text(
+        f"{prefix};const h=crypto.createHash('{weak_alg}').update(buf).digest('hex');\n",
+        encoding="utf-8",
+    )
+    # 2. Large >64 KB single-line vendor bundle without .min.js suffix is skipped cleanly as a minified artifact.
+    (assets / "vendor_plotly.js").write_text("function v(x){return x+1}" * 5000, encoding="utf-8")
+
+    t0 = time.perf_counter()
+    report = evaluate_repository(tmp_path)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 1.0, f"Minified JS scan regressed to {elapsed:.2f}s"
+    assert any(f.rule_id == "JS-CRYPTO-001" for f in report.findings)
+    js_res = next(a for a in report.adapters if a.language == "javascript")
+    assert any("Skipped 1 minified/bundled JS artifact" in n for n in js_res.notes)
+
+
 def test_pruned_walk_shields_badge_and_level3_ux_tip(tmp_path: pathlib.Path, capsys) -> None:
     _init_minimal_py_repo(tmp_path, "def ok() -> int:\n    return 1\n")
     # Huge ignored directory with planted bad syntax/findings must be pruned at directory level.
