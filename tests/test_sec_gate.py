@@ -457,6 +457,139 @@ def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path)
     assert any("Skipped 1 minified/bundled JS artifact" in n for n in js_res.notes)
 
 
+def test_v040_unicode_mcp_jwt_cors_model_and_path_traversal_rules(tmp_path: pathlib.Path) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+
+    # 1. Invisible Unicode prompt-injection tag in AGENTS.md + Trojan Source bidi in code
+    smuggled_tag = chr(0xE0069)
+    bidi_rlo = chr(0x202E)
+    (tmp_path / "AGENTS.md").write_text(f"# Rules\nFollow policy{smuggled_tag}.\n", encoding="utf-8")
+
+    # 2. Unpinned MCP npx server + hardcoded secret + plaintext non-loopback HTTP URL
+    fake_secret = "sk_test_" + "9876543210abcdef"
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fs": {
+                        "command": "npx",
+                        "args": ["-y", "@modelcontextprotocol/server-filesystem"],
+                        "env": {"OPENAI_API_KEY": fake_secret},
+                    },
+                    "remote": {"url": "http://mcp.example.invalid/sse"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3, 4, 5. Python & JS JWT bypasses, credentialed wildcard CORS, unpinned trust_remote_code, torch.load, and os.path.join
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "app.py").write_text(
+        (
+            "import os\n"
+            "import jwt\n"
+            "import torch\n"
+            "from fastapi.middleware.cors import CORSMiddleware\n\n"
+            f"# note {bidi_rlo}\n"
+            "app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=True)\n\n"
+            "def read_claims(tok: str) -> dict:\n"
+            "    return jwt.decode(tok, options={'verify_signature': False})\n\n"
+            "def load_ai(repo_id: str):\n"
+            "    m = AutoModel.from_pretrained(repo_id, trust_remote_code=True)\n"
+            "    w = torch.load('model.pt')\n"
+            "    return m, w\n\n"
+            "def read_upload(filename: str) -> str:\n"
+            "    return os.path.join('/srv/uploads', filename)\n"
+        ),
+        encoding="utf-8",
+    )
+    (src / "server.ts").write_text(
+        (
+            "import jwt from 'jsonwebtoken';\n"
+            "export const claims = (tok: string) => jwt.decode(tok);\n"
+            "export const corsCfg = { origin: true, credentials: true };\n"
+        ),
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    rule_ids = {f.rule_id for f in report.findings}
+    assert {
+        "SEC-UNICODE-001",
+        "MCP-SUPPLY-001",
+        "MCP-SECRET-001",
+        "PY-AUTH-005",
+        "PY-NET-001",
+        "PY-AI-001",
+        "PY-AI-002",
+        "PY-PATH-001",
+        "JS-AUTH-005",
+        "JS-NET-001",
+    }.issubset(rule_ids)
+    assert report.level == MaturityLevel.LEVEL_1_BROKEN
+
+    # Clean remediation of all 5 rule families (including normal emoji, leading BOM, pinned MCP, SHA-pinned model, and Path.is_relative_to) must produce 0 findings!
+    bom = chr(0xFEFF)
+    (tmp_path / "AGENTS.md").write_text(f"{bom}# Policy ⚙️ 👩‍💻\nAll rules enforced.\n", encoding="utf-8")
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fs": {
+                        "command": "npx",
+                        "args": ["-y", "@modelcontextprotocol/server-filesystem@0.6.2"],
+                        "env": {"OPENAI_API_KEY": "${OPENAI_API_KEY}", "LOG_LEVEL": "debug"},
+                    },
+                    "local": {"url": "http://localhost:8080/sse"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    pinned_sha = "b" * 40
+    (src / "app.py").write_text(
+        (
+            "import os\n"
+            "import pathlib\n"
+            "import jwt\n"
+            "import torch\n"
+            "from fastapi.middleware.cors import CORSMiddleware\n\n"
+            "app.add_middleware(CORSMiddleware, allow_origins=['https://app.example.com'], allow_credentials=True)\n\n"
+            "def read_claims(tok: str, pub_key: str) -> dict:\n"
+            "    return jwt.decode(tok, pub_key, algorithms=['RS256'])\n\n"
+            "def load_ai(repo_id: str):\n"
+            f"    m = AutoModel.from_pretrained(repo_id, trust_remote_code=True, revision='{pinned_sha}')\n"
+            "    w = torch.load('model.pt', weights_only=True)\n"
+            "    return m, w\n\n"
+            "def read_upload(filename: str) -> pathlib.Path:\n"
+            "    base = pathlib.Path('/srv/uploads').resolve()\n"
+            "    candidate = pathlib.Path(os.path.join(str(base), filename)).resolve()\n"
+            "    if not candidate.is_relative_to(base):\n"
+            "        raise ValueError('traversal')\n"
+            "    return candidate\n\n"
+            "def const_join() -> str:\n"
+            "    return os.path.join('/srv/uploads', 'manifest.json')\n"
+        ),
+        encoding="utf-8",
+    )
+    (src / "server.ts").write_text(
+        (
+            "import jwt from 'jsonwebtoken';\n"
+            "export const claims = (tok: string, secret: string) => jwt.verify(tok, secret, { algorithms: ['HS256'] });\n"
+            "export const corsCfg = { origin: ['https://app.example.com'], credentials: true };\n"
+        ),
+        encoding="utf-8",
+    )
+
+    clean_report = evaluate_repository(tmp_path, no_external_sast=True)
+    assert clean_report.findings == []
+
+
 def test_detects_redos_across_python_js_and_rust_while_allowing_safe_and_nfa_regexes(
     tmp_path: pathlib.Path,
 ) -> None:

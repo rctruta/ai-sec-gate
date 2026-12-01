@@ -17,6 +17,8 @@ from ai_sec_gate.redos import analyze_regex_redos
 
 TOY_CIPHER_FN_HINTS = ("caesar", "cipher", "encrypt", "obfuscate", "rot13")
 RE_CALL_NAMES = frozenset({"compile", "search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer"})
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+PATH_GUARD_ATTRS = frozenset({"is_relative_to", "commonpath", "basename"})
 
 
 def _names_in_node(node: ast.AST) -> set[str]:
@@ -53,11 +55,16 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.approved_kdfs: list[str] = list(crypto["approved_kdfs"])
         self.pw_keywords: list[str] = [k.lower() for k in crypto["password_identifiers"]]
         self.secret_cmp_keywords: list[str] = [k.lower() for k in crypto["secret_compare_identifiers"]]
+        self.untrusted_path_keywords: list[str] = [k.lower() for k in crypto["untrusted_path_identifiers"]]
         self.fn_scope_names: list[set[str]] = []
         self.fn_names: list[str] = []
+        self.fn_has_path_guard: list[bool] = []
         self.assign_targets: list[set[str]] = []
         self.re_module_aliases: set[str] = set()
         self.re_direct_funcs: set[str] = set()
+        self.jwt_decode_funcs: set[str] = set()
+        self.torch_load_funcs: set[str] = set()
+        self.os_path_join_funcs: set[str] = set()
         self.findings: list[Finding] = []
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -71,13 +78,31 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for alias in node.names:
                 if alias.name in RE_CALL_NAMES:
                     self.re_direct_funcs.add(alias.asname or alias.name)
+        elif node.module in ("jwt", "jose.jwt"):
+            for alias in node.names:
+                if alias.name == "decode":
+                    self.jwt_decode_funcs.add(alias.asname or "decode")
+        elif node.module == "torch":
+            for alias in node.names:
+                if alias.name == "load":
+                    self.torch_load_funcs.add(alias.asname or "load")
+        elif node.module in ("os.path", "posixpath"):
+            for alias in node.names:
+                if alias.name == "join":
+                    self.os_path_join_funcs.add(alias.asname or "join")
         self.generic_visit(node)
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         arg_names = {a.arg.lower() for a in node.args.args + node.args.kwonlyargs}
         arg_names.add(node.name.lower())
+        has_guard = any(
+            (isinstance(ch, ast.Attribute) and ch.attr in PATH_GUARD_ATTRS)
+            or (isinstance(ch, ast.Name) and ch.id in PATH_GUARD_ATTRS)
+            for ch in ast.walk(node)
+        )
         self.fn_scope_names.append(arg_names)
         self.fn_names.append(node.name.lower())
+        self.fn_has_path_guard.append(has_guard)
 
         if not self.is_test_file and self._looks_like_toy_cipher(node, arg_names):
             self.findings.append(
@@ -95,6 +120,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.fn_scope_names.pop()
         self.fn_names.pop()
+        self.fn_has_path_guard.pop()
 
     visit_FunctionDef = _visit_fn
     visit_AsyncFunctionDef = _visit_fn
@@ -146,7 +172,170 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                             remediation="Anchor with `^`/`\\b`, require non-overlapping delimiters inside repeated groups, or use Python 3.11+ possessive quantifiers (`*+`, `++`).",
                         )
                     )
+            self._check_jwt_and_cors(node)
+            self._check_ai_model_loading(node)
+            self._check_os_path_join(node)
         self.generic_visit(node)
+
+    def _check_jwt_and_cors(self, node: ast.Call) -> None:
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+
+        # 1. PY-AUTH-005: JWT signature verification disabled or alg="none"
+        is_jwt_decode = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "decode"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in ("jwt", "pyjwt")
+        ) or (isinstance(node.func, ast.Name) and node.func.id in self.jwt_decode_funcs)
+
+        if is_jwt_decode:
+            verify_off = isinstance(kw_map.get("verify"), ast.Constant) and kw_map["verify"].value is False
+            opts = kw_map.get("options")
+            if isinstance(opts, ast.Dict):
+                for k, v in zip(opts.keys, opts.values, strict=False):
+                    if (
+                        isinstance(k, ast.Constant)
+                        and k.value == "verify_signature"
+                        and isinstance(v, ast.Constant)
+                        and v.value is False
+                    ):
+                        verify_off = True
+            algs = kw_map.get("algorithms")
+            alg_none = False
+            if isinstance(algs, (ast.List, ast.Tuple, ast.Set)):
+                alg_none = any(
+                    isinstance(el, ast.Constant) and isinstance(el.value, str) and el.value.lower() == "none"
+                    for el in algs.elts
+                )
+            if verify_off or alg_none:
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-AUTH-005",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="JWT signature verification disabled (`verify_signature=False` / `algorithms=['none']`).",
+                        remediation="Always verify JWT cryptographic signatures against an explicit non-'none' algorithm allowlist.",
+                    )
+                )
+
+        # 2. PY-NET-001: Credentialed wildcard CORS
+        cred_kw = kw_map.get("allow_credentials") or kw_map.get("supports_credentials")
+        origins_kw = kw_map.get("allow_origins") or kw_map.get("origins")
+        if isinstance(cred_kw, ast.Constant) and cred_kw.value is True and origins_kw is not None:
+            has_wildcard = (isinstance(origins_kw, ast.Constant) and origins_kw.value == "*") or (
+                isinstance(origins_kw, (ast.List, ast.Tuple, ast.Set))
+                and any(isinstance(el, ast.Constant) and el.value == "*" for el in origins_kw.elts)
+            )
+            if has_wildcard:
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-NET-001",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Wildcard CORS origin ('*') combined with allow_credentials=True.",
+                        remediation="Specify an explicit origin allowlist when enabling CORS credentials.",
+                    )
+                )
+
+    def _check_ai_model_loading(self, node: ast.Call) -> None:
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+
+        # 1. PY-AI-001: HuggingFace trust_remote_code=True without 40-char commit SHA revision
+        trc = kw_map.get("trust_remote_code")
+        if isinstance(trc, ast.Constant) and trc.value is True:
+            rev = kw_map.get("revision")
+            pinned_sha = (
+                isinstance(rev, ast.Constant)
+                and isinstance(rev.value, str)
+                and bool(SHA40_RE.fullmatch(rev.value))
+            )
+            if not pinned_sha:
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-AI-001",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="`trust_remote_code=True` used without pinning `revision` to an immutable 40-char commit SHA.",
+                        remediation="Set `trust_remote_code=False` or pin `revision='<40-char-commit-sha>'` to prevent remote code execution.",
+                    )
+                )
+
+        # 2. PY-AI-002: torch.load() without weights_only=True (arbitrary pickle RCE)
+        is_torch_load = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "load"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "torch"
+        ) or (isinstance(node.func, ast.Name) and node.func.id in self.torch_load_funcs)
+
+        if is_torch_load:
+            wo = kw_map.get("weights_only")
+            if not (isinstance(wo, ast.Constant) and wo.value is True):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-AI-002",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="`torch.load()` invoked without `weights_only=True` enables arbitrary pickle code execution.",
+                        remediation="Use `safetensors` or pass `weights_only=True` to `torch.load()`.",
+                    )
+                )
+
+    def _check_os_path_join(self, node: ast.Call) -> None:
+        if len(node.args) < 2:
+            return
+        is_osp_join = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "path"
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "os"
+        ) or (isinstance(node.func, ast.Name) and node.func.id in self.os_path_join_funcs)
+
+        if not is_osp_join:
+            return
+        if self.fn_has_path_guard and self.fn_has_path_guard[-1]:
+            return
+
+        tail_args = node.args[1:]
+        if all(isinstance(a, ast.Constant) for a in tail_args):
+            return
+
+        arg_idents: set[str] = set()
+        for a in tail_args:
+            if isinstance(a, ast.Constant):
+                continue
+            if isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr == "basename":
+                continue
+            arg_idents.update(_names_in_node(a))
+
+        if not arg_idents:
+            return
+        scope_idents = set(arg_idents)
+        if self.fn_scope_names:
+            scope_idents.update(self.fn_scope_names[-1])
+
+        if _matches_any(scope_idents, self.untrusted_path_keywords):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-PATH-001",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message="`os.path.join()` discards the base directory if an untrusted path argument starts with `/` or `..`.",
+                    remediation="Resolve with `pathlib.Path(base, user_path).resolve()` and verify `.is_relative_to(base.resolve())`.",
+                )
+            )
 
     def _resolve_regex_pattern(self, node: ast.Call) -> str | None:
         if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):

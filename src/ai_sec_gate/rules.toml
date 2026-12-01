@@ -66,16 +66,79 @@ random_secret_identifiers = [
     "otp",
 ]
 
+# Identifier substrings indicating external/user-supplied file paths in os.path.join().
+untrusted_path_identifiers = [
+    "filename",
+    "file_name",
+    "user_path",
+    "user_file",
+    "upload",
+    "request_path",
+    "client_path",
+    "raw_path",
+    "input_path",
+    "attachment",
+]
+
+[agent_surface]
+# AI coding agent instruction files targeted by "Rules File Backdoor" invisible Unicode attacks.
+instruction_files = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "COPILOT.md",
+    "SKILL.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+    ".github/copilot-instructions.md",
+]
+mcp_config_names = [
+    ".mcp.json",
+    "mcp.json",
+]
+mcp_runner_commands = ["npx", "bunx", "uvx", "pipx"]
+mcp_secret_env_keywords = [
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+    "bearer",
+    "credential",
+    "pat",
+]
+mcp_non_secret_env_keys = [
+    "PATH",
+    "PYTHONPATH",
+    "NODE_ENV",
+    "LOG_LEVEL",
+    "FASTMCP_LOG_LEVEL",
+    "RUST_LOG",
+    "HOME",
+    "USER",
+    "PORT",
+    "HOST",
+    "TZ",
+]
+
 [posture]
 sha_pin_length = 40
 level_1_rules = [
     "PY-CRYPTO-001",
     "PY-CRYPTO-003",
+    "PY-AUTH-005",
+    "PY-AI-001",
+    "PY-AI-002",
     "JS-CRYPTO-001",
     "JS-RAND-001",
     "JS-EXEC-001",
     "JS-TLS-001",
+    "JS-AUTH-005",
     "RS-CRYPTO-001",
+    "SEC-UNICODE-001",
+    "MCP-SECRET-001",
 ]
 ignore_dirs = [
     ".git",

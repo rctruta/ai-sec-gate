@@ -9,14 +9,14 @@
 
 Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helper library, and active hook prover for repositories written with AI coding agents.
 
-General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken primitives like `md5` or `eval`, yet miss semantic AI failure modes such as hashing user passwords with plain `sha256` (safe for checksums, brute-forceable for passwords), generating catastrophic ReDoS validation regexes (`CWE-1333`), comparing digests with `==`, or skipping `// SAFETY:` invariants on Rust `unsafe` blocks. `ai-sec-gate` pairs semantic source checks across Python, JS/TS, and Rust with repository posture verification and isolated red-team hook probes.
+General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken primitives like `md5` or `eval`, yet miss AI-era failure modes: invisible Unicode prompt-injection tags in `AGENTS.md` / `.cursorrules`, unpinned MCP server runners (`npx -y`), plain `sha256` on user passwords, catastrophic ReDoS regexes (`CWE-1333`), JWT/CORS verification bypasses, unpinned `trust_remote_code=True` model loads, `os.path.join` traversal traps, and undocumented Rust `unsafe` blocks. `ai-sec-gate` pairs semantic source and AI-surface checks across Python, JS/TS, and Rust with repository posture verification and isolated red-team hook probes.
 
 ## The 4-Level Maturity Scale
 
 | Level | Label | Meaning |
 | --- | --- | --- |
-| **1** | `LEVEL_1_BROKEN` | Toy/reversible cipher, broken hash (`md5`/`sha1`), unsafe `eval`/`Math.random()` token/TLS bypass, CRITICAL finding, or leaked/unignored `.env`. |
-| **2** | `LEVEL_2_NAIVE` | Fast-hash password trap (`sha256(password)`), catastrophic ReDoS regex (`CWE-1333`), timing-unsafe secret comparison, undocumented Rust `unsafe`, unpinned dependencies, or missing SAST / secret scanning / SHA-pinned CI. |
+| **1** | `LEVEL_1_BROKEN` | Invisible Unicode / Trojan Source backdoor, hardcoded MCP secret, broken crypto/JWT bypass, unpinned `trust_remote_code=True` / `torch.load` pickle RCE, unsafe `eval`/`Math.random()` token/TLS bypass, or leaked `.env`. |
+| **2** | `LEVEL_2_NAIVE` | Fast-hash password trap (`sha256(password)`), ReDoS regex (`CWE-1333`), credentialed wildcard CORS, `os.path.join` traversal, unpinned MCP runner, timing-unsafe `==`, undocumented Rust `unsafe`, or missing SAST / secret scanning / SHA-pinned CI. |
 | **3** | `LEVEL_3_HARDENED` | Clean semantic + SAST scan, salted slow KDFs (`scrypt`/`bcrypt`/`argon2`), secret scanning (`gitleaks`), and 40-char SHA-pinned GitHub Actions. |
 | **4** | `LEVEL_4_VERIFIED` | All Level 3 controls **plus** CI dependency vulnerability auditing (`pip-audit` / `npm|pnpm|yarn audit` / `cargo audit`) and active red-team hook verification (`--prove`). |
 
@@ -31,7 +31,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.3.0  # or 40-char commit SHA
+    rev: v0.4.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -45,7 +45,7 @@ repos:
 uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 --badge /tmp/sec-posture.json
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.3.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.4.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 3. Local CLI & Module Invocation
@@ -110,16 +110,20 @@ Declarative defaults live in `src/ai_sec_gate/rules.toml` and can be overridden 
 
 | Rule / Adapter | Language | What it checks |
 | --- | --- | --- |
+| `SEC-UNICODE-001` | AI Surface | Trojan Source bidi overrides (`CVE-2021-42574`), invisible Unicode tag smugglers (`U+E0000`..`U+E007F`), and zero-width characters in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `SKILL.md`, and code. |
+| `MCP-SUPPLY-001` / `MCP-SECRET-001` | AI Surface | Unpinned `npx`/`bunx`/`uvx`/`pipx` packages, non-HTTPS remote URLs, and hardcoded literal credentials in `.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`. |
 | `PY-CRYPTO-001` | Python | Broken hash (`md4`, `md5`, `sha1`) used without `usedforsecurity=False`. |
 | `PY-CRYPTO-002` | Python | Fast hash (`sha256`, `sha512`, `blake2b`, etc.) applied to password material instead of `scrypt` / `bcrypt` / `argon2`. |
 | `PY-CRYPTO-003` | Python | Toy character-shift / XOR cipher (`caesar`, `rot13`, modular `ord()`) on secret or cipher functions. |
-| `PY-AUTH-004` | Python | Direct `==` / `!=` comparison on digest, HMAC, signature, or token identifiers instead of `hmac.compare_digest`. |
+| `PY-AUTH-004` / `PY-AUTH-005` | Python | Timing-unsafe `==` on digests/tokens and disabled JWT signature verification (`verify_signature=False` / `algorithms=['none']`). |
+| `PY-NET-001` / `PY-PATH-001` | Python | Credentialed wildcard CORS (`allow_origins=['*']` + `allow_credentials=True`) and unguarded `os.path.join()` on untrusted path inputs. |
+| `PY-AI-001` / `PY-AI-002` | Python | Unpinned HuggingFace `trust_remote_code=True` (missing 40-char `revision` SHA) and `torch.load()` without `weights_only=True`. |
 | `PY-DOS-001` | Python | Catastrophic ReDoS regex backtracking (`CWE-1333`: nested or overlapping unbounded quantifiers in `re.*`). |
 | `RUFF-S*` / `PY-DEP-*` | Python | Delegates general SAST to `ruff check --select S` (skipped automatically when `ruff-check` + `S` is already in `pre-commit`) and `pip-audit` (`--with-deps-audit`). |
 | `JS-SUPPLY-001` / `JS-DEP-*` | JS / TS | Verifies lockfile presence (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`) and runs `npm` / `pnpm` / `yarn` audit. |
 | `JS-CRYPTO-001` / `JS-CRYPTO-002` | JS / TS | Catches broken hashes (`md5`/`sha1`) and fast hashes (`createHash('sha256')` / `subtle.digest`) applied to passwords. |
-| `JS-RAND-001` / `JS-AUTH-004` | JS / TS | Flags `Math.random()` on tokens/secrets/nonces and `===` / `==` on digests/signatures instead of `crypto.timingSafeEqual`. |
-| `JS-EXEC-001` / `JS-TLS-001` / `JS-DOS-001` | JS / TS | Flags `eval()`, `new Function()`, `shell: true`, `rejectUnauthorized: false`, and ReDoS (`CWE-1333`) in `/.../` or `RegExp(...)`. |
+| `JS-RAND-001` / `JS-AUTH-004` / `JS-AUTH-005` | JS / TS | Flags `Math.random()` on tokens/nonces, timing-unsafe `===` on digests, and unverified `jwt.decode()` / `algorithms: ['none']`. |
+| `JS-EXEC-001` / `JS-TLS-001` / `JS-NET-001` / `JS-DOS-001` | JS / TS | Flags `eval()`, `new Function()`, `shell: true`, `rejectUnauthorized: false`, credentialed wildcard/`origin: true` CORS, and ReDoS (`CWE-1333`). |
 | `RS-SUPPLY-001` / `RS-DEP-*` | Rust | Checks workspace `Cargo.toml` manifests for `*` versions or unpinned `git` deps (missing `rev`) and integrates `cargo audit`. |
 | `RS-UNSAFE-001` / `RS-CLIPPY-*` | Rust | Requires preceding `// SAFETY:` comments on production `unsafe` blocks/fns/impls and integrates `cargo clippy` (`--with-clippy`). |
 | `RS-CRYPTO-001` / `RS-CRYPTO-002` / `RS-AUTH-004` / `RS-DOS-001` | Rust | Catches MD5/SHA-1 calls, fast SHA-2/BLAKE hashes on passwords, non-constant-time `==`, and ReDoS in backtracking `fancy_regex`/`pcre2` crates (exempting linear-time `regex::Regex`). |
