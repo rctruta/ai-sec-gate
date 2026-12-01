@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-sec-gate"
-version = "0.2.0"
+version = "0.2.1"
 description = "Language-extensible security posture verifier, semantic crypto/auth AST scanner, and active hook prover."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -27,7 +27,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.2.0  # or 40-char commit SHA
+    rev: v0.2.1  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -38,7 +38,7 @@ repos:
 
 ```bash
 # Run directly from git tag/SHA without adding runtime dependencies
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.2.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.2.1 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 
 # Once published on PyPI
 uvx ai-sec-gate check . --prove --min-level 4
