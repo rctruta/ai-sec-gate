@@ -20,7 +20,7 @@ from ai_sec_gate.models import AdapterResult, Finding
 UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b)")
 SAFETY_COMMENT_RE = re.compile(r"(?://|/\*|\*)\s*(?:SAFETY|#\s*Safety)\s*:?", re.IGNORECASE)
 RS_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
-RS_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]{0,200}>)?\s*\(([^()]{0,300})\)")
+RS_FN_RE = re.compile(r"\bfn\s++([A-Za-z_][A-Za-z0-9_]*+)\s*+(?:<[^>]{0,200}+>)?\s*+\(([^()]{0,300}+)\)")
 RS_BROKEN_HASH_RE = re.compile(
     r"(?:\bMd5\s*::\s*(?:new|digest)\b|\bmd5\s*::\s*compute\b|\bMd4\s*::\s*(?:new|digest)\b"
     r"|\bSha1\s*::\s*(?:new|digest)\b|\bsha1_smol\s*::)"
