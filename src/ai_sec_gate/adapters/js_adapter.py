@@ -109,6 +109,7 @@ class JavaScriptAdapter(LanguageAdapter):
         *,
         with_deps_audit: bool = False,
         with_clippy: bool = False,
+        no_external_sast: bool = False,
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
         js_files = iter_source_files(root, (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"), ignore_dirs)

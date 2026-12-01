@@ -1,8 +1,9 @@
 # ai-sec-gate
 
 [![CI](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/tag/rctruta/ai-sec-gate?label=release&color=blue)](https://github.com/rctruta/ai-sec-gate/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
-[![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-lightgrey.svg)](https://creativecommons.org/licenses/by/4.0/)
+[![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 
 Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helper library, and active hook prover for repositories written with AI coding agents.
 
@@ -29,6 +30,8 @@ repos:
     rev: v0.2.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
+        # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
+        # (while CI enforces --prove --with-deps-audit --min-level 4).
 ```
 
 ### 2. CI Level-4 verification via `uvx`

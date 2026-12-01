@@ -25,6 +25,7 @@ class LanguageAdapter(abc.ABC):
         *,
         with_deps_audit: bool = False,
         with_clippy: bool = False,
+        no_external_sast: bool = False,
     ) -> AdapterResult:
         """Scan files and (optionally) dependencies/linters for this language."""
 

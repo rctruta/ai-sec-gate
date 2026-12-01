@@ -20,15 +20,7 @@ jobs:
           uv tool install pre-commit
           git config core.hooksPath .githooks   # hooks do not clone
           .venv/bin/pytest
-          .venv/bin/python -m ai_sec_gate check . --prove --min-level 4
-          AUDIT_REQS="$(mktemp)"
-          uv pip freeze --python .venv/bin/python > "$AUDIT_REQS"
-          uvx pip-audit --no-deps --disable-pip -r "$AUDIT_REQS"
-          rm -f "$AUDIT_REQS"
-          if [ -f package.json ] && command -v npm >/dev/null 2>&1; then
-            npm test
-            [ -f package-lock.json ] && npm audit --audit-level=high
-          fi
+          .venv/bin/python -m ai_sec_gate check . --prove --with-deps-audit --min-level 4
 
   gates:  # the hooks are local policy and bypassable; this copy is not
     runs-on: ubuntu-26.04

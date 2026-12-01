@@ -78,6 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run cargo clippy security/unsafe lint pass on Rust workspaces.",
     )
     check_p.add_argument(
+        "--no-external-sast",
+        action="store_true",
+        help="Run only in-process semantic checks without spawning external SAST subprocesses (e.g. ruff).",
+    )
+    check_p.add_argument(
         "--prove",
         action="store_true",
         help="Also run isolated red-team hook probes (required to reach Level 4).",
@@ -111,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
             target,
             with_deps_audit=args.with_deps_audit,
             with_clippy=args.with_clippy,
+            no_external_sast=args.no_external_sast,
             run_probes=args.prove,
         )
         probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
