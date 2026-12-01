@@ -457,6 +457,82 @@ def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path)
     assert any("Skipped 1 minified/bundled JS artifact" in n for n in js_res.notes)
 
 
+def test_detects_redos_across_python_js_and_rust_while_allowing_safe_and_nfa_regexes(
+    tmp_path: pathlib.Path,
+) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "validators.py").write_text(
+        (
+            "import re\n"
+            "from re import match\n"
+            "BAD_EMAIL = re.compile(r'^([a-zA-Z0-9]+[-_]?)+@example\\.com$')\n"
+            "def check_hdr(line: str) -> object:\n"
+            "    return match(r'^\\s*-?\\s*uses:', line)\n"
+        ),
+        encoding="utf-8",
+    )
+    (src / "validators.ts").write_text(
+        (
+            "export const SLUG_RE = /^([a-z0-9]+[-_]?)+$/;\n"
+            "export const ALT_RE = new RegExp('^(\\\\w+|\\\\d+)+$');\n"
+        ),
+        encoding="utf-8",
+    )
+    (src / "lib.rs").write_text(
+        (
+            "use fancy_regex::Regex;\n"
+            "pub fn bad_re() -> Regex {\n"
+            '    Regex::new(r"^([a-z0-9]+[-_]?)+$").unwrap()\n'
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    py_hits = [f for f in report.findings if f.rule_id == "PY-DOS-001"]
+    js_hits = [f for f in report.findings if f.rule_id == "JS-DOS-001"]
+    rs_hits = [f for f in report.findings if f.rule_id == "RS-DOS-001"]
+    assert len(py_hits) == 2
+    assert len(js_hits) == 2
+    assert len(rs_hits) == 1
+    assert report.level == MaturityLevel.LEVEL_2_NAIVE
+
+    # Safe regexes, JS division operators, and Rust's linear-time `regex::Regex` crate must produce 0 findings.
+    (src / "validators.py").write_text(
+        (
+            "import re\n"
+            "SAFE_SLUG = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')\n"
+            "SAFE_USES = re.compile(r'^[ \\t]*+(?:-[ \\t]*+)?uses:')\n"
+        ),
+        encoding="utf-8",
+    )
+    (src / "validators.ts").write_text(
+        (
+            "export const ratio = (a: number, b: number) => a / b / 2;\n"
+            "export const SAFE_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;\n"
+        ),
+        encoding="utf-8",
+    )
+    (src / "lib.rs").write_text(
+        (
+            "use regex::Regex;\n"
+            "pub fn safe_linear_nfa() -> Regex {\n"
+            '    Regex::new(r"^([a-z0-9]+[-_]?)+$").unwrap()\n'
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    clean_report = evaluate_repository(tmp_path, no_external_sast=True)
+    assert clean_report.findings == []
+
+
 def test_all_compiled_regexes_resist_redos_backtracking() -> None:
     """Introspect every compiled regex in ai_sec_gate and assert O(N) runtime on pathological inputs."""
     import importlib

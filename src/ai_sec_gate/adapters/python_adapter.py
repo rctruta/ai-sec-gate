@@ -13,8 +13,10 @@ from typing import Any
 
 from ai_sec_gate.adapters.base import LanguageAdapter, iter_source_files
 from ai_sec_gate.models import AdapterResult, Finding
+from ai_sec_gate.redos import analyze_regex_redos
 
 TOY_CIPHER_FN_HINTS = ("caesar", "cipher", "encrypt", "obfuscate", "rot13")
+RE_CALL_NAMES = frozenset({"compile", "search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer"})
 
 
 def _names_in_node(node: ast.AST) -> set[str]:
@@ -54,7 +56,22 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.fn_scope_names: list[set[str]] = []
         self.fn_names: list[str] = []
         self.assign_targets: list[set[str]] = []
+        self.re_module_aliases: set[str] = set()
+        self.re_direct_funcs: set[str] = set()
         self.findings: list[Finding] = []
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.name == "re":
+                self.re_module_aliases.add(alias.asname or "re")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module == "re":
+            for alias in node.names:
+                if alias.name in RE_CALL_NAMES:
+                    self.re_direct_funcs.add(alias.asname or alias.name)
+        self.generic_visit(node)
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         arg_names = {a.arg.lower() for a in node.args.args + node.args.kwonlyargs}
@@ -110,10 +127,40 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.assign_targets.pop()
 
     def visit_Call(self, node: ast.Call) -> None:
-        func_name = self._resolve_hash_call(node)
-        if func_name and not self.is_test_file:
-            self._check_hash_call(node, func_name)
+        if not self.is_test_file:
+            func_name = self._resolve_hash_call(node)
+            if func_name:
+                self._check_hash_call(node, func_name)
+            regex_pat = self._resolve_regex_pattern(node)
+            if regex_pat is not None:
+                redos_msg = analyze_regex_redos(regex_pat)
+                if redos_msg:
+                    self.findings.append(
+                        Finding(
+                            rule_id="PY-DOS-001",
+                            severity="HIGH",
+                            language="python",
+                            path=self.rel_path,
+                            line=node.lineno,
+                            message=f"ReDoS backtracking vulnerability (CWE-1333) in regex: {redos_msg}",
+                            remediation="Anchor with `^`/`\\b`, require non-overlapping delimiters inside repeated groups, or use Python 3.11+ possessive quantifiers (`*+`, `++`).",
+                        )
+                    )
         self.generic_visit(node)
+
+    def _resolve_regex_pattern(self, node: ast.Call) -> str | None:
+        if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+            return None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self.re_module_aliases
+            and node.func.attr in RE_CALL_NAMES
+        ):
+            return node.args[0].value
+        if isinstance(node.func, ast.Name) and node.func.id in self.re_direct_funcs:
+            return node.args[0].value
+        return None
 
     def _resolve_hash_call(self, node: ast.Call) -> str | None:
         # Matches hashlib.sha256(...), sha256(...), or hashlib.new("sha256", ...)

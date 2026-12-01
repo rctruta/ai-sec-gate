@@ -16,6 +16,7 @@ from ai_sec_gate.adapters.base import (
     strip_c_comments,
 )
 from ai_sec_gate.models import AdapterResult, Finding
+from ai_sec_gate.redos import analyze_regex_redos
 
 LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
 IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
@@ -35,6 +36,74 @@ EXPR_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
 EXEC_DANGER_RE = re.compile(r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bshell\s*:\s*true\b)")
 TLS_BYPASS_PROP_RE = re.compile(r"\brejectUnauthorized\s*:\s*false\b")
 TLS_BYPASS_ENV_RE = re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"`]?0['\"`]?")
+REGEXP_CTOR_RE = re.compile(r"\bRegExp\s*+\(\s*+(['\"`])((?:\\.|(?!\1)[^\\\n]){1,500}+)\1")
+REGEX_PRECEDERS = frozenset("=(,[!:&|?{;~+-")
+
+
+def _extract_js_regex_patterns(nc_line: str) -> list[str]:
+    """Extract JS `/pattern/flags` literals and `RegExp('pattern')` strings in O(N) time."""
+    patterns: list[str] = []
+    if len(nc_line) <= MAX_SCOPE_LINE_LEN and "/" in nc_line:
+        n = len(nc_line)
+        i = 0
+        last_non_ws = ""
+        last_word = ""
+        while i < n:
+            ch = nc_line[i]
+            if ch in ("'", '"', "`"):
+                quote = ch
+                i += 1
+                while i < n:
+                    if nc_line[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if nc_line[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+                last_non_ws = quote
+                last_word = ""
+                continue
+            if ch == "/" and i + 1 < n and nc_line[i + 1] not in ("/", "*", " ", "="):
+                if last_non_ws == "" or last_non_ws in REGEX_PRECEDERS or last_word in ("return", "case", "throw"):
+                    j = i + 1
+                    in_cls = False
+                    while j < n:
+                        c = nc_line[j]
+                        if c == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if c == "[":
+                            in_cls = True
+                        elif c == "]":
+                            in_cls = False
+                        elif c == "/" and not in_cls:
+                            pat = nc_line[i + 1 : j]
+                            if pat:
+                                patterns.append(pat)
+                            j += 1
+                            while j < n and nc_line[j].isalpha():
+                                j += 1
+                            break
+                        j += 1
+                    i = j
+                    last_non_ws = "/"
+                    last_word = ""
+                    continue
+            if ch.isalpha() or ch == "_":
+                last_word += ch
+                last_non_ws = ch
+            elif not ch.isspace():
+                last_non_ws = ch
+                last_word = ""
+            i += 1
+
+    if "RegExp" in nc_line:
+        for m in REGEXP_CTOR_RE.finditer(nc_line):
+            raw_pat = m.group(2).replace("\\\\", "\\")
+            if raw_pat:
+                patterns.append(raw_pat)
+    return patterns
 
 NULLISH_TOKENS = {"null", "undefined", "true", "false", "0", "''", '""', "``"}
 CONTROL_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "typeof", "export", "async", "function"}
@@ -301,6 +370,24 @@ class JavaScriptAdapter(LanguageAdapter):
                         remediation="Keep TLS certificate verification enabled and configure custom CA bundles via 'ca' if needed.",
                     )
                 )
+
+            # 6. Catastrophic regex backtracking / ReDoS (JS-DOS-001)
+            if "/" in nc_line or "RegExp" in nc_line:
+                for js_pat in _extract_js_regex_patterns(nc_line):
+                    redos_msg = analyze_regex_redos(js_pat)
+                    if redos_msg:
+                        findings.append(
+                            Finding(
+                                rule_id="JS-DOS-001",
+                                severity="HIGH",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message=f"ReDoS backtracking vulnerability (CWE-1333) in JS/TS regex: {redos_msg}",
+                                remediation="Rewrite regex without nested/overlapping unbounded quantifiers, or validate length bounds before matching.",
+                            )
+                        )
+                        break
 
         return findings
 
