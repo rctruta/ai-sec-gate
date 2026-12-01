@@ -16,6 +16,7 @@ from ai_sec_gate.adapters.base import (
     strip_c_comments,
 )
 from ai_sec_gate.models import AdapterResult, Finding
+from ai_sec_gate.redos import analyze_regex_redos
 
 UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b)")
 SAFETY_COMMENT_RE = re.compile(r"(?://|/\*|\*)\s*(?:SAFETY|#\s*Safety)\s*:?", re.IGNORECASE)
@@ -31,6 +32,9 @@ RS_FAST_HASH_RE = re.compile(
 RS_EQ_OP_RE = re.compile(r"(?<![=!<>])(?:==|!=)(?!=)")
 RS_SPLIT_LEFT_RE = re.compile(r"[;,({?&|:\n]")
 RS_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
+RS_REGEX_NEW_RE = re.compile(
+    r"\bRegex\s*+::\s*+new\s*+\(\s*+(?:r#*\"([^\n\"]{1,500}+)\"#*|\"((?:\\.|[^\"\\\n]){1,500}+)\")"
+)
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
@@ -267,6 +271,13 @@ class RustAdapter(LanguageAdapter):
         pw_kws = list(crypto_cfg["password_identifiers"])
         cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
 
+        uses_backtracking_regex_crate = "fancy_regex" in prod_raw or "pcre2" in prod_raw
+        no_comments = (
+            strip_c_comments(prod_raw, blank_strings=False, single_quote_strings=False)
+            if uses_backtracking_regex_crate
+            else ""
+        )
+        nc_lines = no_comments.splitlines() if uses_backtracking_regex_crate else []
         raw_lines = prod_raw.splitlines()
         st_lines = structural.splitlines()
         rs_scopes = _compute_rs_fn_scopes(st_lines)
@@ -274,6 +285,23 @@ class RustAdapter(LanguageAdapter):
         for idx, st_line in enumerate(st_lines):
             lineno = idx + 1
             fn_scope = rs_scopes[idx] if idx < len(rs_scopes) else set()
+            if uses_backtracking_regex_crate and idx < len(nc_lines) and "Regex" in nc_lines[idx]:
+                for rm in RS_REGEX_NEW_RE.finditer(nc_lines[idx]):
+                    pat = rm.group(1) or (rm.group(2) or "").replace("\\\\", "\\")
+                    redos_msg = analyze_regex_redos(pat)
+                    if redos_msg:
+                        findings.append(
+                            Finding(
+                                rule_id="RS-DOS-001",
+                                severity="HIGH",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message=f"ReDoS backtracking vulnerability (CWE-1333) in fancy_regex/pcre2 pattern: {redos_msg}",
+                                remediation="Prefer Rust's linear-time `regex::Regex` crate, or remove nested/overlapping unbounded quantifiers.",
+                            )
+                        )
+                        break
 
             # 1. Undocumented unsafe blocks / fns / impls (RS-UNSAFE-001)
             if UNSAFE_ITEM_RE.search(st_line) and not _has_safety_comment(raw_lines, idx):
