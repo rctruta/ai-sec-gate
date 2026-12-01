@@ -88,3 +88,20 @@ class SecurityReport:
             "adapters": [asdict(a) for a in self.adapters if a.detected],
             "probes": [asdict(p) for p in self.probes],
         }
+
+    def to_shields_badge(self, label: str = "ai-sec-gate") -> dict[str, object]:
+        """Build a Shields.io Endpoint v1 JSON payload reflecting actual maturity."""
+        palette = {
+            MaturityLevel.LEVEL_1_BROKEN: ("Level 1 · broken", "e05d44"),
+            MaturityLevel.LEVEL_2_NAIVE: ("Level 2 · naive", "dfb317"),
+            MaturityLevel.LEVEL_3_HARDENED: ("Level 3 · hardened", "007ec6"),
+            MaturityLevel.LEVEL_4_VERIFIED: ("Level 4 · verified", "4c1"),
+        }
+        message, color = palette[self.level]
+        return {
+            "schemaVersion": 1,
+            "label": label,
+            "message": message,
+            "color": color,
+            "isError": int(self.level) <= 2,
+        }

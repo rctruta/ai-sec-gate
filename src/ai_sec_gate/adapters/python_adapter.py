@@ -272,21 +272,27 @@ class PythonAdapter(LanguageAdapter):
             result.notes.append("External ruff S-scan skipped (--no-external-sast).")
         elif _ruff_s_wired_in_precommit(root):
             result.notes.append("External ruff S-scan skipped (already enforced via ruff-check + 'S' in pre-commit).")
-        else:
-            self._run_ruff_bandit(root, result)
+        elif py_files:
+            self._run_ruff_bandit(root, py_files, result)
 
         if with_deps_audit:
             self._run_pip_audit(root, result)
         return result
 
-    def _run_ruff_bandit(self, root: pathlib.Path, result: AdapterResult) -> None:
+    def _run_ruff_bandit(
+        self,
+        root: pathlib.Path,
+        py_files: list[pathlib.Path],
+        result: AdapterResult,
+    ) -> None:
         ruff_bin = shutil.which("ruff")
         if not ruff_bin:
             result.notes.append("ruff not found on PATH; external S-rule scan skipped.")
             return
+        rel_targets = [p.relative_to(root).as_posix() for p in py_files]
         try:
             proc = subprocess.run(
-                [ruff_bin, "check", "--select", "S", "--ignore", "S101,S603,S607", "--output-format", "json", "."],
+                [ruff_bin, "check", "--select", "S", "--ignore", "S101,S603,S607", "--output-format", "json", "--", *rel_targets],
                 cwd=root,
                 capture_output=True,
                 text=True,

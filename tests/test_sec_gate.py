@@ -420,6 +420,31 @@ def test_pip_audit_filters_local_file_urls_and_uses_real_temp_file(tmp_path: pat
     assert captured_reqs == ["pytest==9.2.0\npackaging==26.4\n"]
 
 
+def test_pruned_walk_shields_badge_and_level3_ux_tip(tmp_path: pathlib.Path, capsys) -> None:
+    _init_minimal_py_repo(tmp_path, "def ok() -> int:\n    return 1\n")
+    # Huge ignored directory with planted bad syntax/findings must be pruned at directory level.
+    nm = tmp_path / "_site" / "nested"
+    nm.mkdir(parents=True)
+    alg = "m" + "d5"
+    (nm / "ignored.py").write_text(f"import hashlib\nX = hashlib.{alg}(b'x').hexdigest()\n", encoding="utf-8")
+
+    badge_file = tmp_path / "out" / "badge.json"
+    # Repo is Level 2 (missing CI/hooks) while requiring --min-level 3 -> exits 1 AND still writes degraded badge!
+    rc = main(["check", str(tmp_path), "--min-level", "3", "--badge", str(badge_file), "--format", "shields", "--no-external-sast"])
+    assert rc == 1
+    shields_out = json.loads(capsys.readouterr().out)
+    assert shields_out["schemaVersion"] == 1
+    assert shields_out["message"] == "Level 2 · naive"
+    assert shields_out["isError"] is True
+    assert json.loads(badge_file.read_text(encoding="utf-8")) == shields_out
+
+    # Self-scan without --prove sits at Level 3 and prints the --prove UX tip in text mode.
+    rc_self = main(["check", str(REPO_ROOT), "--min-level", "3"])
+    text_out = capsys.readouterr().out
+    assert rc_self == 0
+    assert "tip: pass --prove" in text_out
+
+
 def test_dogfood_self_achieves_level3_and_cli_json(capsys) -> None:
     rc = main(["check", str(REPO_ROOT), "--min-level", "3", "--format", "json"])
     out = capsys.readouterr().out

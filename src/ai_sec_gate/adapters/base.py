@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import abc
+import os
 import pathlib
 from typing import Any
 
@@ -35,15 +36,19 @@ def iter_source_files(
     suffixes: tuple[str, ...],
     ignore_dirs: set[str],
 ) -> list[pathlib.Path]:
-    """Walk target repository skipping configured ignored directories and symlinks."""
+    """Walk target repository pruning ignored directories and symlinks top-down."""
     matched: list[pathlib.Path] = []
-    for entry in sorted(root.rglob("*")):
-        if entry.is_symlink():
-            continue
-        rel_parts = entry.relative_to(root).parts
-        if any(part in ignore_dirs for part in rel_parts[:-1]):
-            continue
-        if entry.is_file() and entry.suffix in suffixes:
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur = pathlib.Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in ignore_dirs and not (cur / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            if not fname.endswith(suffixes):
+                continue
+            entry = cur / fname
+            if entry.is_symlink():
+                continue
             matched.append(entry)
     return matched
 

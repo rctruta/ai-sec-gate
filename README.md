@@ -1,6 +1,7 @@
 # ai-sec-gate
 
 [![CI](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
+[![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/sec-posture.json)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ai-sec-gate?color=blue)](https://pypi.org/project/ai-sec-gate/)
 [![Release](https://img.shields.io/github/v/tag/rctruta/ai-sec-gate?label=release&color=blue)](https://github.com/rctruta/ai-sec-gate/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://github.com/rctruta/ai-sec-gate/blob/main/LICENSE)
@@ -19,6 +20,8 @@ General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken
 | **3** | `LEVEL_3_HARDENED` | Clean semantic + SAST scan, salted slow KDFs (`scrypt`/`bcrypt`/`argon2`), secret scanning (`gitleaks`), and 40-char SHA-pinned GitHub Actions. |
 | **4** | `LEVEL_4_VERIFIED` | All Level 3 controls **plus** CI dependency vulnerability auditing (`pip-audit` / `npm|pnpm|yarn audit` / `cargo audit`) and active red-team hook verification (`--prove`). |
 
+> **Note on Level 3 vs. Level 4 locally:** Running `ai-sec-gate check .` executes fast static checks only, which cap at Level 3 (`LEVEL_3_HARDENED`). Pass `--prove` (`ai-sec-gate check . --prove`) to clone the repository into a temporary workspace, verify that `git commit` hooks actively block planted violations, and reach Level 4 (`LEVEL_4_VERIFIED`).
+
 ## Install & Integration (`pre-commit` & `uvx`)
 
 ### 1. Commit-time gate via `.pre-commit-config.yaml`
@@ -28,21 +31,21 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.2.2  # or 40-char commit SHA
+    rev: v0.2.3  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
         # (while CI enforces --prove --with-deps-audit --min-level 4).
 ```
 
-### 2. CI Level-4 verification via `uvx`
+### 2. CI Level-4 verification & live Shields badge via `uvx`
 
 ```bash
-# Run directly from PyPI
-uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4
+# Run directly from PyPI and emit a Shields.io Endpoint v1 badge JSON
+uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 --badge /tmp/sec-posture.json
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.2.2 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.2.3 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 3. Local CLI & Module Invocation
@@ -50,16 +53,27 @@ uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.2.2 ai-sec-gate check .
 ```bash
 uv sync
 
-# Console entrypoint or module execution (requires Level 3+ by default)
+# Fast static evaluation (caps at Level 3; prints tip when ready for --prove)
 uv run ai-sec-gate check .
 uv run python3 -m ai_sec_gate check . --with-clippy
 
-# Full Level 4 verification (runs isolated red-team hook probes + JSON output)
+# Full Level 4 verification (runs isolated red-team hook probes + JSON or Shields output)
 uv run ai-sec-gate check /path/to/repo --prove --min-level 4 --format json
+uv run ai-sec-gate check /path/to/repo --prove --format shields
 
 # Run only the isolated hook prover against a repository
 uv run ai-sec-gate prove /path/to/repo
 ```
+
+## Continuous Posture, Live Badges, & Honest Scope Boundaries
+
+A static badge pasted once into a README creates a false sense of security if posture later degrades. Production-grade enforcement for solo and multi-agent repositories relies on three operational habits:
+
+1. **Scheduled CVE Drift Checks (`schedule: cron`)**: While branch protection prevents code and hook regressions between commits, locked third-party dependencies can drop from Level 4 to Level 2 overnight when a new CVE is disclosed. Pairing `pull_request` gates with a weekly GitHub Actions `schedule` trigger re-runs `--with-deps-audit` automatically against fresh advisory databases.
+2. **Truth-Backed Endpoint Badges (`--badge FILE`)**: `--badge` writes a Shields.io Endpoint JSON payload (`Level 4 · verified` green down to `Level 1 · broken` red) *before* exiting non-zero. Publishing that JSON from `main` and scheduled CI runs (for example to an unprotected `badges` branch) ensures the README shield reflects live repository health and automatically downgrades when a scheduled audit fails.
+3. **Defense-in-Depth Boundaries**:
+   - *Covered by automated gates*: `.env` & secret hygiene (`gitleaks`), broken and context-naive crypto/auth primitives, Rust `// SAFETY:` invariants, lockfile & 40-char GitHub Action SHA pinning, ecosystem CVE audits, and active pre-commit hook verification.
+   - *Outside static analysis (requires explicit setup & tests)*: Remote GitHub branch protection (`Require PR` + required status checks + `Include administrators`) must be enabled via GitHub repository settings or API, and application-specific authorization logic (such as cross-tenant IDOR boundaries) requires dedicated integration tests.
 
 ## Behavioral KDF & Verifier Test Helpers (`ai_sec_gate.testing`)
 
@@ -100,7 +114,7 @@ Declarative defaults live in `src/ai_sec_gate/rules.toml` and can be overridden 
 | `PY-CRYPTO-002` | Python | Fast hash (`sha256`, `sha512`, `blake2b`, etc.) applied to password material instead of `scrypt` / `bcrypt` / `argon2`. |
 | `PY-CRYPTO-003` | Python | Toy character-shift / XOR cipher (`caesar`, `rot13`, modular `ord()`) on secret or cipher functions. |
 | `PY-AUTH-004` | Python | Direct `==` / `!=` comparison on digest, HMAC, signature, or token identifiers instead of `hmac.compare_digest`. |
-| `RUFF-S*` / `PY-DEP-*` | Python | Delegates general SAST to `ruff check --select S` (when on `PATH`) and `pip-audit` (`--with-deps-audit`). |
+| `RUFF-S*` / `PY-DEP-*` | Python | Delegates general SAST to `ruff check --select S` (skipped automatically when `ruff-check` + `S` is already in `pre-commit`) and `pip-audit` (`--with-deps-audit`). |
 | `JS-SUPPLY-001` / `JS-DEP-*` | JS / TS | Verifies lockfile presence (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`) and runs `npm` / `pnpm` / `yarn` audit. |
 | `JS-CRYPTO-001` / `JS-CRYPTO-002` | JS / TS | Catches broken hashes (`md5`/`sha1`) and fast hashes (`createHash('sha256')` / `subtle.digest`) applied to passwords. |
 | `JS-RAND-001` / `JS-AUTH-004` | JS / TS | Flags `Math.random()` on tokens/secrets/nonces and `===` / `==` on digests/signatures instead of `crypto.timingSafeEqual`. |

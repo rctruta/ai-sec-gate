@@ -7,7 +7,7 @@ import pathlib
 import sys
 
 from ai_sec_gate import __version__
-from ai_sec_gate.models import SecurityReport
+from ai_sec_gate.models import MaturityLevel, SecurityReport
 from ai_sec_gate.runner import evaluate_repository
 
 
@@ -15,9 +15,15 @@ def _format_text(report: SecurityReport) -> str:
     lines: list[str] = [
         f"ai-sec-gate report: {report.target}",
         f"Maturity: Level {int(report.level)} ({report.level.name})",
-        "",
-        "Posture checks:",
     ]
+    if report.level == MaturityLevel.LEVEL_3_HARDENED and not report.probes and not report.findings:
+        if all(p.passed for p in report.posture):
+            lines.append("  tip: pass --prove to verify active git hooks and reach Level 4 (LEVEL_4_VERIFIED).")
+        else:
+            lines.append("  tip: add CI dependency auditing and pass --prove to reach Level 4 (LEVEL_4_VERIFIED).")
+
+    lines.append("")
+    lines.append("Posture checks:")
     for p in report.posture:
         mark = "PASS" if p.passed else "FAIL"
         lines.append(f"  [{mark}] {p.check_id} (L{p.required_for_level}): {p.detail}")
@@ -59,7 +65,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     check_p = sub.add_parser("check", help="Scan code, evaluate security posture, and compute Level 1-4 score.")
     check_p.add_argument("path", nargs="?", default=".", help="Target repository path (default: current directory).")
-    check_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
+    check_p.add_argument(
+        "--format",
+        choices=("text", "json", "shields"),
+        default="text",
+        help="Output format ('shields' emits Shields.io Endpoint v1 JSON).",
+    )
+    check_p.add_argument(
+        "--badge",
+        metavar="FILE",
+        help="Write a Shields.io Endpoint v1 JSON badge file reflecting actual Level 1-4 posture.",
+    )
     check_p.add_argument(
         "--min-level",
         type=int,
@@ -122,8 +138,15 @@ def main(argv: list[str] | None = None) -> int:
         probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
         min_ok = int(report.level) >= args.min_level and len(report.findings) == 0 and probes_ok
 
+        if args.badge:
+            badge_path = pathlib.Path(args.badge)
+            badge_path.parent.mkdir(parents=True, exist_ok=True)
+            badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
+
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
+    elif args.format == "shields":
+        print(json.dumps(report.to_shields_badge(), indent=2))
     else:
         print(_format_text(report))
 
