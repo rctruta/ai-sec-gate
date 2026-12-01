@@ -20,7 +20,7 @@ from ai_sec_gate.models import AdapterResult, Finding
 UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b)")
 SAFETY_COMMENT_RE = re.compile(r"(?://|/\*|\*)\s*(?:SAFETY|#\s*Safety)\s*:?", re.IGNORECASE)
 RS_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
-RS_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
+RS_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]{0,200}>)?\s*\(([^()]{0,300})\)")
 RS_BROKEN_HASH_RE = re.compile(
     r"(?:\bMd5\s*::\s*(?:new|digest)\b|\bmd5\s*::\s*compute\b|\bMd4\s*::\s*(?:new|digest)\b"
     r"|\bSha1\s*::\s*(?:new|digest)\b|\bsha1_smol\s*::)"
@@ -28,7 +28,9 @@ RS_BROKEN_HASH_RE = re.compile(
 RS_FAST_HASH_RE = re.compile(
     r"\b(Sha224|Sha256|Sha384|Sha512|Sha3_256|Sha3_512|Blake2b|Blake2s|blake3)\s*::\s*(?:new|digest|hash)\b"
 )
-RS_COMPARE_RE = re.compile(r"([^=!;\n]+?)\s*(==|!=)\s*([^=;\n]+)")
+RS_EQ_OP_RE = re.compile(r"(?<![=!<>])(?:==|!=)(?!=)")
+RS_SPLIT_LEFT_RE = re.compile(r"[;,({?&|:\n]")
+RS_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
@@ -112,9 +114,10 @@ def _compute_rs_fn_scopes(st_lines: list[str]) -> list[set[str]]:
     pending: set[str] | None = None
 
     for line in st_lines:
-        m = RS_FN_RE.search(line)
-        if m:
-            pending = set(RS_IDENT_RE.findall(m.group(1) + " " + m.group(2)))
+        if len(line) <= 2000 and "fn " in line and "(" in line:
+            m = RS_FN_RE.search(line)
+            if m:
+                pending = set(RS_IDENT_RE.findall(m.group(1) + " " + m.group(2)))
 
         for ch in line:
             if ch == "{":
@@ -319,27 +322,29 @@ class RustAdapter(LanguageAdapter):
                         )
                     )
 
-            # 4. Timing-unsafe secret slice/token comparison (RS-AUTH-004)
-            for cm in RS_COMPARE_RE.finditer(st_line):
-                lhs, rhs = cm.group(1).strip(), cm.group(3).strip()
-                if rhs in ("None", "0", '""', 'b""') or lhs in ("None", "0"):
-                    continue
-                if ".len(" in lhs or ".len(" in rhs or ".is_empty(" in lhs or ".is_empty(" in rhs:
-                    continue
-                cmp_idents = set(RS_IDENT_RE.findall(lhs)) | set(RS_IDENT_RE.findall(rhs))
-                if matches_normalized(cmp_idents, cmp_kws):
-                    findings.append(
-                        Finding(
-                            rule_id="RS-AUTH-004",
-                            severity="MEDIUM",
-                            language=self.language,
-                            path=rel,
-                            line=lineno,
-                            message="Direct '=='/'!=' comparison on secret/signature variable leaks timing side-channels.",
-                            remediation="Compare secret slices in constant time via subtle::ConstantTimeEq (ct_eq) or ring::constant_time::verify_slices_are_equal.",
+            # 4. Timing-unsafe secret slice/token comparison (RS-AUTH-004) — O(N) operator-anchored scan
+            if "==" in st_line or "!=" in st_line:
+                for cm in RS_EQ_OP_RE.finditer(st_line):
+                    lhs = RS_SPLIT_LEFT_RE.split(st_line[max(0, cm.start() - 120) : cm.start()])[-1].strip()
+                    rhs = RS_SPLIT_RIGHT_RE.split(st_line[cm.end() : cm.end() + 120])[0].strip()
+                    if not lhs or not rhs or rhs in ("None", "0", '""', 'b""') or lhs in ("None", "0"):
+                        continue
+                    if ".len(" in lhs or ".len(" in rhs or ".is_empty(" in lhs or ".is_empty(" in rhs:
+                        continue
+                    cmp_idents = set(RS_IDENT_RE.findall(lhs)) | set(RS_IDENT_RE.findall(rhs))
+                    if matches_normalized(cmp_idents, cmp_kws):
+                        findings.append(
+                            Finding(
+                                rule_id="RS-AUTH-004",
+                                severity="MEDIUM",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message="Direct '=='/'!=' comparison on secret/signature variable leaks timing side-channels.",
+                                remediation="Compare secret slices in constant time via subtle::ConstantTimeEq (ct_eq) or ring::constant_time::verify_slices_are_equal.",
+                            )
                         )
-                    )
-                    break
+                        break
 
         return findings
 
