@@ -36,6 +36,11 @@ EXPR_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
 EXEC_DANGER_RE = re.compile(r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bshell\s*:\s*true\b)")
 TLS_BYPASS_PROP_RE = re.compile(r"\brejectUnauthorized\s*:\s*false\b")
 TLS_BYPASS_ENV_RE = re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"`]?0['\"`]?")
+JWT_DECODE_RE = re.compile(r"\b(?:jwt\s*+\.\s*+decode|decodeJwt)\s*+\(")
+JWT_VERIFY_RE = re.compile(r"\b(?:jwt\s*+\.\s*+verify|jwtVerify)\b")
+JWT_ALG_NONE_RE = re.compile(r"\balgorithms\s*+:\s*+\[[^\]]{0,120}?['\"`][Nn][Oo][Nn][Ee]['\"`]")
+CORS_CRED_RE = re.compile(r"\bcredentials\s*+:\s*+true\b")
+CORS_WILDCARD_RE = re.compile(r"\borigin\s*+:\s*+(?:true\b|['\"`]\*['\"`])")
 REGEXP_CTOR_RE = re.compile(r"\bRegExp\s*+\(\s*+(['\"`])((?:\\.|(?!\1)[^\\\n]){1,500}+)\1")
 REGEX_PRECEDERS = frozenset("=(,[!:&|?{;~+-")
 
@@ -251,6 +256,7 @@ class JavaScriptAdapter(LanguageAdapter):
 
         no_comments = strip_c_comments(raw, blank_strings=False, single_quote_strings=True)
         structural = strip_c_comments(raw, blank_strings=True, single_quote_strings=True)
+        file_has_jwt_verify = bool(JWT_VERIFY_RE.search(structural))
 
         nc_lines = no_comments.splitlines()
         st_lines = structural.splitlines()
@@ -388,6 +394,41 @@ class JavaScriptAdapter(LanguageAdapter):
                             )
                         )
                         break
+
+            # 7. JWT verification bypass (JS-AUTH-005)
+            if (
+                not file_has_jwt_verify
+                and ("decode" in st_line or "decodeJwt" in st_line)
+                and JWT_DECODE_RE.search(st_line)
+                and "complete" not in st_line
+            ) or ("algorithms" in nc_line and JWT_ALG_NONE_RE.search(nc_line)):
+                findings.append(
+                    Finding(
+                        rule_id="JS-AUTH-005",
+                        severity="HIGH",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="Unverified JWT decoding (`jwt.decode` / `decodeJwt` without `verify` or `algorithms: ['none']`).",
+                        remediation="Verify JWT cryptographic signatures with `jwt.verify(token, key, { algorithms: [...] })` or `jose.jwtVerify`.",
+                    )
+                )
+
+            # 8. Credentialed wildcard or reflected-origin CORS (JS-NET-001)
+            if "credentials" in st_line and CORS_CRED_RE.search(st_line):
+                cors_window = "\n".join(nc_lines[max(0, idx - 3) : min(len(nc_lines), idx + 4)])
+                if CORS_WILDCARD_RE.search(cors_window):
+                    findings.append(
+                        Finding(
+                            rule_id="JS-NET-001",
+                            severity="HIGH",
+                            language=self.language,
+                            path=rel,
+                            line=lineno,
+                            message="CORS `credentials: true` combined with `origin: '*'` or unrestricted `origin: true`.",
+                            remediation="Restrict `origin` to an explicit allowlist of trusted origins when `credentials: true` is enabled.",
+                        )
+                    )
 
         return findings
 
