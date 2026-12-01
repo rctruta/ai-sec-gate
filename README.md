@@ -1,8 +1,9 @@
 # ai-sec-gate
 
 [![CI](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/ai-sec-gate?color=blue)](https://pypi.org/project/ai-sec-gate/)
 [![Release](https://img.shields.io/github/v/tag/rctruta/ai-sec-gate?label=release&color=blue)](https://github.com/rctruta/ai-sec-gate/releases)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://github.com/rctruta/ai-sec-gate/blob/main/LICENSE)
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 
 Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helper library, and active hook prover for repositories written with AI coding agents.
@@ -27,7 +28,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.2.1  # or 40-char commit SHA
+    rev: v0.2.2  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -37,11 +38,11 @@ repos:
 ### 2. CI Level-4 verification via `uvx`
 
 ```bash
-# Run directly from git tag/SHA without adding runtime dependencies
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.2.1 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+# Run directly from PyPI
+uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4
 
-# Once published on PyPI
-uvx ai-sec-gate check . --prove --min-level 4
+# Or pin to an immutable git tag / 40-char commit SHA
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.2.2 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 3. Local CLI & Module Invocation
@@ -119,4 +120,4 @@ sh .gates/tests/prove_gates.sh
 
 ## License
 
-Copyright 2026 Ramona C. Truta. Code is licensed under the [Apache License 2.0](LICENSE). Documentation is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Copyright 2026 Ramona C. Truta. Code is licensed under the [Apache License 2.0](https://github.com/rctruta/ai-sec-gate/blob/main/LICENSE). Documentation is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

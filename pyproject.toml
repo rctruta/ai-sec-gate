@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-sec-gate"
-version = "0.2.1"
-description = "Language-extensible security posture verifier, semantic crypto/auth AST scanner, and active hook prover."
+version = "0.2.2"
+description = "Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helpers, and active hook prover."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
@@ -13,6 +13,39 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = []
+keywords = [
+    "security",
+    "sast",
+    "ast",
+    "pre-commit",
+    "cryptography",
+    "kdf",
+    "ai-agents",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/rctruta/ai-sec-gate"
+Repository = "https://github.com/rctruta/ai-sec-gate"
+Issues = "https://github.com/rctruta/ai-sec-gate/issues"
+Changelog = "https://github.com/rctruta/ai-sec-gate/releases"
 
 [project.scripts]
 ai-sec-gate = "ai_sec_gate.cli:main"
@@ -24,6 +57,15 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ai_sec_gate"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/ai_sec_gate",
+    "tests",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

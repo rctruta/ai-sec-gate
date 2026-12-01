@@ -4,12 +4,6 @@
 # release workflow. A publishing surface cannot exist without its rules, and
 # cannot lose its defining file without saying so.
 #
-# TOML rather than YAML because tomllib has been in the standard library since
-# Python 3.11, and a gate in this registry must run with no dependencies
-# installed. The YAML version broke init-agent-project outright: a freshly
-# bootstrapped project has no pyyaml, so the gate crashed in the pre-commit
-# hook and the very first commit never happened.
-#
 # EDITING NOTE. Do not write `requires = []` or `checks = []` here. TOML makes
 # an inline array immutable, so a later [[surfaces.requires]] block cannot
 # extend it and tomllib raises "cannot mutate immutable namespace". Omit them
@@ -23,14 +17,21 @@ kind = "toml_project_version"
 
 [[surfaces]]
 id = "pypi"
-status = "planned"
+status = "live"
 trigger = ".github/workflows/release.yml"
 why = "a Python distribution on PyPI, published by a release workflow"
-# When this goes live, the useful requirement is that the README exists,
-# because PyPI renders it as the project description:
-#   [[surfaces.requires]]
-#   kind = "file_exists"
-#   path = "README.md"
+
+[[surfaces.requires]]
+kind = "file_exists"
+path = "README.md"
+
+[[surfaces.requires]]
+kind = "file_exists"
+path = "LICENSE"
+
+[[surfaces.checks]]
+path = ".gates/check_wheel.py"
+stages = ["postbuild"]
 
 
 [[surfaces]]

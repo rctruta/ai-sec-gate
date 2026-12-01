@@ -27,9 +27,23 @@ import glob
 import os
 import re
 import sys
+import tomllib
 import zipfile
 
-PACKAGE = "sql_benchmarks"
+
+def _resolve_package_name():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if os.path.basename(here) == ".gates":
+        pyproject = os.path.join(os.path.dirname(here), "pyproject.toml")
+        if os.path.isfile(pyproject):
+            with open(pyproject, "rb") as f:
+                name = tomllib.load(f).get("project", {}).get("name")
+            if name:
+                return name.replace("-", "_")
+    return "sql_benchmarks"
+
+
+PACKAGE = _resolve_package_name()
 # Split so this file is not itself a finding. It is installed into every
 # seeded project, and gitleaks' home-path rule scans it -- a detector
 # that trips its sibling detector blocks the first commit of a fresh repo.
@@ -38,8 +52,9 @@ TEXT_EXT = (".py", ".md", ".txt", ".yaml", ".yml", ".json", ".sh", ".cfg", ".tom
 
 
 def main():
-    if len(sys.argv) > 1:
-        path = sys.argv[1]
+    pos_args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    if pos_args:
+        path = pos_args[0]
     else:
         wheels = sorted(glob.glob("dist/*.whl"), key=os.path.getmtime)
         if not wheels:
