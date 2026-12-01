@@ -192,7 +192,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-PRECOMMIT_RUFF_RE = re.compile(r"^\s*-\s*id:\s*ruff(?:-check)?\b", re.MULTILINE)
+PRECOMMIT_RUFF_RE = re.compile(r"^[ \t]*+-[ \t]*+id:[ \t]*+ruff(?:-check)?\b", re.MULTILINE)
 
 
 def _has_s_rule(selected: Any) -> bool:

@@ -426,15 +426,20 @@ def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path)
     (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
     (tmp_path / "package.json").write_text('{"name": "site"}\n', encoding="utf-8")
     (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
     assets = tmp_path / "assets"
     assets.mkdir()
 
-    # 1. Single-line 50 KB JS file (below 64 KB bundle threshold) must scan in O(N) (< 0.5s, previously hung >60s)
-    #    and still detect a real finding on that minified line!
+    # 1. Single-line 50 KB JS and Rust files must scan in O(N) (< 1.0s) and still catch findings at the tail.
     weak_alg = "m" + "d5"
     prefix = "function a(x){return b(c(d(e(x))))+1}" * 1200
     (assets / "inline_app.js").write_text(
         f"{prefix};const h=crypto.createHash('{weak_alg}').update(buf).digest('hex');\n",
+        encoding="utf-8",
+    )
+    rs_prefix = "pub fn step(x: i32) -> i32 { x + 1 } " * 1200
+    (assets / "inline_mod.rs").write_text(
+        f"{rs_prefix} pub fn tail(auth_token: &[u8], b: &[u8]) -> bool {{ auth_token == b }}\n",
         encoding="utf-8",
     )
     # 2. Large >64 KB single-line vendor bundle without .min.js suffix is skipped cleanly as a minified artifact.
@@ -444,10 +449,54 @@ def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path)
     report = evaluate_repository(tmp_path)
     elapsed = time.perf_counter() - t0
 
-    assert elapsed < 1.0, f"Minified JS scan regressed to {elapsed:.2f}s"
-    assert any(f.rule_id == "JS-CRYPTO-001" for f in report.findings)
+    assert elapsed < 1.0, f"Long-line JS/Rust scan regressed to {elapsed:.2f}s"
+    rule_ids = {f.rule_id for f in report.findings}
+    assert "JS-CRYPTO-001" in rule_ids
+    assert "RS-AUTH-004" in rule_ids
     js_res = next(a for a in report.adapters if a.language == "javascript")
     assert any("Skipped 1 minified/bundled JS artifact" in n for n in js_res.notes)
+
+
+def test_all_compiled_regexes_resist_redos_backtracking() -> None:
+    """Introspect every compiled regex in ai_sec_gate and assert O(N) runtime on pathological inputs."""
+    import importlib
+    import pkgutil
+    import re
+    import time
+    import ai_sec_gate
+
+    adversarial_payloads = [
+        "a(b(c(d(x))))+1" * 3000,
+        "ident_name " * 4000,
+        "const x = (a, b, c):" + "T" * 40000,
+        "async f(a, b):" + "T" * 40000,
+        "fn foo<" + "T," * 20000,
+        " " * 40000 + "not_a_match",
+        " \n" * 20000 + "not_a_match",
+        "x == y && " * 4000,
+        "// SAFETY " + "a" * 40000,
+    ]
+
+    discovered: list[tuple[str, re.Pattern[str]]] = []
+    for info in pkgutil.walk_packages(ai_sec_gate.__path__, ai_sec_gate.__name__ + "."):
+        if info.name.endswith(".__main__"):
+            continue
+        mod = importlib.import_module(info.name)
+        for attr, obj in vars(mod).items():
+            if isinstance(obj, re.Pattern) and isinstance(obj.pattern, str):
+                discovered.append((f"{info.name}.{attr}", obj))
+
+    assert len(discovered) >= 18, f"Expected to discover package regexes, found {len(discovered)}"
+
+    for name, pattern in discovered:
+        for idx, payload in enumerate(adversarial_payloads):
+            t0 = time.perf_counter()
+            for _ in pattern.finditer(payload):
+                pass
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 100.0, (
+                f"Potential ReDoS backtracking in {name} on payload #{idx}: {elapsed_ms:.1f} ms"
+            )
 
 
 def test_pruned_walk_shields_badge_and_level3_ux_tip(tmp_path: pathlib.Path, capsys) -> None:

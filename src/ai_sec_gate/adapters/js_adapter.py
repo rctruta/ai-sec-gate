@@ -22,11 +22,11 @@ IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
 HASH_CALL_RE = re.compile(
     r"(?:\bcreateHash|\bsubtle\.digest)\s*\(\s*['\"`]([A-Za-z0-9_-]+)['\"`]"
 )
-# Bounded, non-nested quantifiers prevent polynomial backtracking on long/minified lines.
+# Word-anchored possessive quantifiers (Python 3.11+) guarantee O(N) zero-backtracking scans.
 FN_HEADER_RE = re.compile(
-    r"(?:\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]{0,240})\)"
-    r"|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^()]{0,240})\)\s*(?::[^=;\n]{0,120})?=>"
-    r"|(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]{0,240})\)\s*(?::[^{;()\n]{0,120})?\{)"
+    r"(?:\bfunction\s++([A-Za-z_$][A-Za-z0-9_$]*+)\s*+\(([^()]{0,240}+)\)"
+    r"|\b(?:const|let|var)\s++([A-Za-z_$][A-Za-z0-9_$]*+)\s*+=\s*+(?:async\s++)?\(([^()]{0,240}+)\)\s*+(?::[^=;\n]{0,120}+)?=>"
+    r"|\b(?:async\s++)?([A-Za-z_$][A-Za-z0-9_$]*+)\s*+\(([^()]{0,240}+)\)\s*+(?::[^{;()\n]{0,120}+)?\{)"
 )
 MATH_RANDOM_RE = re.compile(r"\bMath\s*\.\s*random\s*\(")
 JS_EQ_OP_RE = re.compile(r"(?<![=!<>])(?:===|!==|==|!=)(?!=)")

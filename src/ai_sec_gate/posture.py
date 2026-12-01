@@ -9,7 +9,7 @@ from typing import Any
 
 from ai_sec_gate.models import PostureCheck
 
-USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.MULTILINE)
+USES_RE = re.compile(r"^[ \t]*+(?:-[ \t]*+)?uses:[ \t]*+([^\s#]+)", re.MULTILINE)
 
 
 def evaluate_posture(root: pathlib.Path, cfg: dict[str, Any]) -> list[PostureCheck]:
