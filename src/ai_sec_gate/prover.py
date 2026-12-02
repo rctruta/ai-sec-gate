@@ -79,11 +79,17 @@ def _is_precondition_unmet(returncode: int, combined_err: str) -> bool:
 
 
 def _first_diagnostic_line(text: str) -> str:
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line:
+    lines = [raw.strip() for raw in text.splitlines() if raw.strip()]
+    if not lines:
+        return "non-zero hook exit"
+    for line in lines:
+        low = line.lower()
+        if any(tok in low for tok in ("failed", "error", "fatal", "missing", "refusing")):
             return line[:160]
-    return "non-zero hook exit"
+    for line in reversed(lines):
+        if not line.endswith(("Passed", "Skipped")):
+            return line[:160]
+    return lines[-1][:160]
 
 
 def _verify_clean_commit_control(
