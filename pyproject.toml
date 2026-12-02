@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-sec-gate"
-version = "0.5.0"
+version = "0.6.0"
 description = "Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helpers, and active hook prover."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -69,6 +69,7 @@ only-include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+norecursedirs = ["scratch", ".gates", "dist", "build", ".venv"]
 
 [tool.gates.no_hardcoding]
 min_length = 25
@@ -80,21 +81,3 @@ exclude = []
 
 [tool.gates.claim_integrity]
 facts_file = ".gates/FACTS.yaml"
-
-[[tool.ai_sec_gate.probes]]
-id = "python-weak-hash"
-description = "Pre-commit refuses weak cryptographic hash (S324)"
-rel_path = "probe_sec_weak_hash.py"
-kind = "python_md5"
-
-[[tool.ai_sec_gate.probes]]
-id = "python-fast-pw-hash"
-description = "Pre-commit ai-sec-gate refuses fast hash on password (PY-CRYPTO-002)"
-rel_path = "probe_sec_fast_pw.py"
-kind = "python_fast_pw_hash"
-
-[[tool.ai_sec_gate.probes]]
-id = "secret-home-path"
-description = "Pre-commit secret scanner refuses absolute home-directory path"
-rel_path = "probe_sec_home_path.py"
-kind = "home_path"

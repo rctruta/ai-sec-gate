@@ -31,7 +31,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.5.0  # or 40-char commit SHA
+    rev: v0.6.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -45,7 +45,7 @@ repos:
 uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 --badge /tmp/sec-posture.json
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.5.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.6.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 3. Local CLI & Module Invocation

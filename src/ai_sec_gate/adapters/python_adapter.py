@@ -11,7 +11,12 @@ import tempfile
 import tomllib
 from typing import Any
 
-from ai_sec_gate.adapters.base import LanguageAdapter, iter_source_files
+from ai_sec_gate.adapters.base import (
+    LanguageAdapter,
+    has_repo_files,
+    is_placeholder_secret,
+    iter_source_files,
+)
 from ai_sec_gate.models import AdapterResult, Finding
 from ai_sec_gate.redos import analyze_regex_redos
 
@@ -21,6 +26,10 @@ RE_ANCHORED_CALL_NAMES = frozenset({"match", "fullmatch"})
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 PATH_GUARD_ATTRS = frozenset({"is_relative_to", "commonpath", "basename"})
 TEST_FIXTURE_RUFF_CODES = frozenset({"S105", "S106", "S107", "S108"})
+BENIGN_S105_LITERALS = frozenset({"PASS", "PASSED", "FAIL", "FAILED", "SKIP", "SKIPPED", "OK", "NONE", "UNKNOWN"})
+BENIGN_S106_KWARGS = frozenset({"token_type", "token_endpoint_auth_method", "grant_type"})
+EXAMPLE_VAR_SUFFIXES = ("_example", "_placeholder", "_default", "_sample", "_template")
+MIN_PBKDF2_ITERATIONS = 100_000
 
 
 def _is_python_test_path(rel: str, name: str) -> bool:
@@ -73,17 +82,53 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.assign_targets: list[set[str]] = []
         self.re_module_aliases: set[str] = set()
         self.re_direct_funcs: dict[str, str] = {}
+        self.jwt_module_aliases: set[str] = {"jwt", "pyjwt"}
         self.jwt_decode_funcs: set[str] = set()
+        self.torch_module_aliases: set[str] = {"torch"}
         self.torch_load_funcs: set[str] = set()
+        self.unsafe_pickle_modules: set[str] = {"joblib", "cloudpickle", "dill"}
+        self.unsafe_pickle_funcs: set[str] = set()
+        self.os_module_aliases: set[str] = {"os"}
+        self.os_environ_aliases: set[str] = set()
+        self.os_path_aliases: set[str] = set()
         self.os_path_join_funcs: set[str] = set()
         self.os_getenv_funcs: set[str] = set()
+        self.pathlib_classes: set[str] = {"Path", "PurePath", "PosixPath", "WindowsPath"}
+        self.path_vars: set[str] = set()
+        self.wildcard_origin_vars: set[str] = set()
         self.safe_const_rel_paths: set[str] = set()
+        self.compiled_re_methods: dict[str, set[str]] = {}
+        self.current_assign_var: list[str | None] = []
         self.findings: list[Finding] = []
+
+    def visit_Module(self, node: ast.Module) -> None:
+        # Pre-collect methods called on compiled regex variables so `PAT = re.compile(...)`
+        # used exclusively with `.match()` / `.fullmatch()` is treated as start-anchored.
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and isinstance(child.func.value, ast.Name)
+                and child.func.attr in RE_CALL_NAMES
+            ):
+                self.compiled_re_methods.setdefault(child.func.value.id, set()).add(child.func.attr)
+        self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
+            bound = alias.asname or alias.name
             if alias.name == "re":
-                self.re_module_aliases.add(alias.asname or "re")
+                self.re_module_aliases.add(bound)
+            elif alias.name == "os":
+                self.os_module_aliases.add(bound)
+            elif alias.name in ("os.path", "posixpath") and alias.asname:
+                self.os_path_aliases.add(alias.asname)
+            elif alias.name in ("jwt", "pyjwt", "jose.jwt"):
+                self.jwt_module_aliases.add(bound)
+            elif alias.name == "torch":
+                self.torch_module_aliases.add(bound)
+            elif alias.name in ("joblib", "cloudpickle", "dill"):
+                self.unsafe_pickle_modules.add(bound)
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -99,6 +144,10 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for alias in node.names:
                 if alias.name == "load":
                     self.torch_load_funcs.add(alias.asname or "load")
+        elif node.module in ("joblib", "cloudpickle", "dill"):
+            for alias in node.names:
+                if alias.name in ("load", "loads"):
+                    self.unsafe_pickle_funcs.add(alias.asname or alias.name)
         elif node.module in ("os.path", "posixpath"):
             for alias in node.names:
                 if alias.name == "join":
@@ -107,6 +156,14 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for alias in node.names:
                 if alias.name == "getenv":
                     self.os_getenv_funcs.add(alias.asname or "getenv")
+                elif alias.name == "environ":
+                    self.os_environ_aliases.add(alias.asname or "environ")
+                elif alias.name == "path":
+                    self.os_path_aliases.add(alias.asname or "path")
+        elif node.module == "pathlib":
+            for alias in node.names:
+                if alias.name in ("Path", "PurePath", "PosixPath", "WindowsPath"):
+                    self.pathlib_classes.add(alias.asname or alias.name)
         self.generic_visit(node)
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -161,6 +218,22 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 has_mod_or_xor = True
         return has_ord and has_mod_or_xor
 
+    @staticmethod
+    def _expr_has_wildcard_origin(expr: ast.expr) -> bool:
+        return (isinstance(expr, ast.Constant) and expr.value == "*") or (
+            isinstance(expr, (ast.List, ast.Tuple, ast.Set))
+            and any(isinstance(el, ast.Constant) and el.value == "*" for el in expr.elts)
+        )
+
+    def _is_pathlib_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Call) and _base_class_name(expr.func) in self.pathlib_classes:
+            return True
+        if isinstance(expr, ast.Name) and expr.id in self.path_vars:
+            return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            return self._is_pathlib_expr(expr.left)
+        return False
+
     def visit_Assign(self, node: ast.Assign) -> None:
         if (
             not self.fn_scope_names
@@ -172,11 +245,22 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for t in node.targets:
                 if isinstance(t, ast.Name):
                     self.safe_const_rel_paths.add(t.id)
+        if self._is_pathlib_expr(node.value):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    self.path_vars.add(t.id)
+        if self._expr_has_wildcard_origin(node.value):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    self.wildcard_origin_vars.add(t.id)
         targets: set[str] = set()
         for t in node.targets:
             targets.update(_names_in_node(t))
+        assigned_var = node.targets[0].id if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)) else None
         self.assign_targets.append(targets)
+        self.current_assign_var.append(assigned_var)
         self.generic_visit(node)
+        self.current_assign_var.pop()
         self.assign_targets.pop()
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
@@ -189,6 +273,40 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             and ".." not in node.value.value
         ):
             self.safe_const_rel_paths.add(node.target.id)
+        if node.value is not None and self._is_pathlib_expr(node.value) and isinstance(node.target, ast.Name):
+            self.path_vars.add(node.target.id)
+        assigned_var = node.target.id if isinstance(node.target, ast.Name) else None
+        self.current_assign_var.append(assigned_var)
+        self.generic_visit(node)
+        self.current_assign_var.pop()
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if not self.is_test_file and isinstance(node.op, ast.Div) and self._is_pathlib_expr(node.left):
+            if not (self.fn_has_path_guard and self.fn_has_path_guard[-1]):
+                right = node.right
+                is_safe_right = (
+                    isinstance(right, ast.Constant)
+                    or (isinstance(right, ast.Name) and right.id in self.safe_const_rel_paths)
+                    or (isinstance(right, ast.Attribute) and right.attr == "name")
+                    or (isinstance(right, ast.Call) and isinstance(right.func, ast.Attribute) and right.func.attr == "basename")
+                )
+                if not is_safe_right:
+                    arg_idents = _names_in_node(right)
+                    scope_idents = set(arg_idents)
+                    if self.fn_scope_names:
+                        scope_idents.update(self.fn_scope_names[-1])
+                    if arg_idents and _matches_any(scope_idents, self.untrusted_path_keywords):
+                        self.findings.append(
+                            Finding(
+                                rule_id="PY-PATH-001",
+                                severity="HIGH",
+                                language="python",
+                                path=self.rel_path,
+                                line=node.lineno,
+                                message="`Path(base) / untrusted` discards the base directory if the right operand starts with `/` or `..`.",
+                                remediation="Resolve with `(Path(base) / user_path).resolve()` and verify `.is_relative_to(Path(base).resolve())`.",
+                            )
+                        )
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -216,6 +334,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             self._check_ai_model_loading(node)
             self._check_os_path_join(node)
             self._check_credential_fallbacks(node)
+            self._check_weak_kdf_iterations(node)
         self.generic_visit(node)
 
     def _is_env_lookup_for_secret(self, node: ast.AST) -> str | None:
@@ -228,15 +347,20 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "getenv"
             and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "os"
+            and node.func.value.id in self.os_module_aliases
         ) or (isinstance(node.func, ast.Name) and node.func.id in self.os_getenv_funcs)
         is_environ_get = (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "get"
-            and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "environ"
-            and isinstance(node.func.value.value, ast.Name)
-            and node.func.value.value.id == "os"
+            and (
+                (
+                    isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == "environ"
+                    and isinstance(node.func.value.value, ast.Name)
+                    and node.func.value.value.id in self.os_module_aliases
+                )
+                or (isinstance(node.func.value, ast.Name) and node.func.value.id in self.os_environ_aliases)
+            )
         )
         if not (is_os_getenv or is_environ_get):
             return None
@@ -255,7 +379,11 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     if kw.arg == "default":
                         default_expr = kw.value
                         break
-            if isinstance(default_expr, ast.Constant) and isinstance(default_expr.value, str) and default_expr.value.strip():
+            if (
+                isinstance(default_expr, ast.Constant)
+                and isinstance(default_expr.value, str)
+                and not is_placeholder_secret(default_expr.value)
+            ):
                 self.findings.append(
                     Finding(
                         rule_id="PY-CRED-001",
@@ -276,7 +404,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
-            and node.args[1].value.strip()
+            and not is_placeholder_secret(node.args[1].value)
         ):
             self.findings.append(
                 Finding(
@@ -296,7 +424,11 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for val in node.values:
                 if env_key is None:
                     env_key = self._is_env_lookup_for_secret(val)
-                elif isinstance(val, ast.Constant) and isinstance(val.value, str) and val.value.strip():
+                elif (
+                    isinstance(val, ast.Constant)
+                    and isinstance(val.value, str)
+                    and not is_placeholder_secret(val.value)
+                ):
                     self.findings.append(
                         Finding(
                             rule_id="PY-CRED-001",
@@ -319,7 +451,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "decode"
             and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in ("jwt", "pyjwt")
+            and node.func.value.id in self.jwt_module_aliases
         ) or (isinstance(node.func, ast.Name) and node.func.id in self.jwt_decode_funcs)
 
         if is_jwt_decode:
@@ -358,9 +490,8 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         cred_kw = kw_map.get("allow_credentials") or kw_map.get("supports_credentials")
         origins_kw = kw_map.get("allow_origins") or kw_map.get("origins")
         if isinstance(cred_kw, ast.Constant) and cred_kw.value is True and origins_kw is not None:
-            has_wildcard = (isinstance(origins_kw, ast.Constant) and origins_kw.value == "*") or (
-                isinstance(origins_kw, (ast.List, ast.Tuple, ast.Set))
-                and any(isinstance(el, ast.Constant) and el.value == "*" for el in origins_kw.elts)
+            has_wildcard = self._expr_has_wildcard_origin(origins_kw) or (
+                isinstance(origins_kw, ast.Name) and origins_kw.id in self.wildcard_origin_vars
             )
             if has_wildcard:
                 self.findings.append(
@@ -400,12 +531,12 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     )
                 )
 
-        # 2. PY-AI-002: torch.load() without weights_only=True (arbitrary pickle RCE)
+        # 2. PY-AI-002: torch.load() without weights_only=True, or joblib/cloudpickle/dill load (arbitrary pickle RCE)
         is_torch_load = (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "load"
             and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "torch"
+            and node.func.value.id in self.torch_module_aliases
         ) or (isinstance(node.func, ast.Name) and node.func.id in self.torch_load_funcs)
 
         if is_torch_load:
@@ -422,6 +553,27 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                         remediation="Use `safetensors` or pass `weights_only=True` to `torch.load()`.",
                     )
                 )
+            return
+
+        is_unsafe_pickle_load = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("load", "loads")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self.unsafe_pickle_modules
+        ) or (isinstance(node.func, ast.Name) and node.func.id in self.unsafe_pickle_funcs)
+        if is_unsafe_pickle_load:
+            loader_label = ast.unparse(node.func) if hasattr(ast, "unparse") else "pickle.load"
+            self.findings.append(
+                Finding(
+                    rule_id="PY-AI-002",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"`{loader_label}()` deserializes arbitrary pickle objects and enables remote code execution.",
+                    remediation="Use safe serialization formats (safetensors, ONNX, JSON, skops) instead of pickle-based loaders.",
+                )
+            )
 
     def _check_os_path_join(self, node: ast.Call) -> None:
         if len(node.args) < 2:
@@ -429,10 +581,15 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         is_osp_join = (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "join"
-            and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "path"
-            and isinstance(node.func.value.value, ast.Name)
-            and node.func.value.value.id == "os"
+            and (
+                (
+                    isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == "path"
+                    and isinstance(node.func.value.value, ast.Name)
+                    and node.func.value.value.id in self.os_module_aliases
+                )
+                or (isinstance(node.func.value, ast.Name) and node.func.value.id in self.os_path_aliases)
+            )
         ) or (isinstance(node.func, ast.Name) and node.func.id in self.os_path_join_funcs)
 
         if not is_osp_join:
@@ -473,6 +630,15 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 )
             )
 
+    def _is_compiled_re_anchored_only(self) -> bool:
+        if not self.current_assign_var:
+            return False
+        var = self.current_assign_var[-1]
+        if not var:
+            return False
+        used = self.compiled_re_methods.get(var)
+        return bool(used) and used.issubset(RE_ANCHORED_CALL_NAMES)
+
     def _resolve_regex_pattern(self, node: ast.Call) -> tuple[str, bool] | None:
         if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
             return None
@@ -482,24 +648,60 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             and node.func.value.id in self.re_module_aliases
             and node.func.attr in RE_CALL_NAMES
         ):
-            return node.args[0].value, node.func.attr in RE_ANCHORED_CALL_NAMES
+            anchored = node.func.attr in RE_ANCHORED_CALL_NAMES or (
+                node.func.attr == "compile" and self._is_compiled_re_anchored_only()
+            )
+            return node.args[0].value, anchored
         if isinstance(node.func, ast.Name) and node.func.id in self.re_direct_funcs:
             orig_name = self.re_direct_funcs[node.func.id]
-            return node.args[0].value, orig_name in RE_ANCHORED_CALL_NAMES
+            anchored = orig_name in RE_ANCHORED_CALL_NAMES or (
+                orig_name == "compile" and self._is_compiled_re_anchored_only()
+            )
+            return node.args[0].value, anchored
         return None
 
+    def _check_weak_kdf_iterations(self, node: ast.Call) -> None:
+        fn_name = _base_class_name(node.func)
+        if fn_name != "pbkdf2_hmac":
+            return
+        iters_expr: ast.expr | None = node.args[3] if len(node.args) >= 4 else None
+        if iters_expr is None:
+            for kw in node.keywords:
+                if kw.arg == "iterations":
+                    iters_expr = kw.value
+                    break
+        if isinstance(iters_expr, ast.Constant) and isinstance(iters_expr.value, int) and iters_expr.value < MIN_PBKDF2_ITERATIONS:
+            self.findings.append(
+                Finding(
+                    rule_id="PY-CRYPTO-002",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"`pbkdf2_hmac()` configured with weak iteration count ({iters_expr.value} < {MIN_PBKDF2_ITERATIONS}).",
+                    remediation="Use >= 600,000 PBKDF2-HMAC-SHA256 iterations (OWASP) or prefer argon2 / scrypt.",
+                )
+            )
+
     def _resolve_hash_call(self, node: ast.Call) -> str | None:
-        # Matches hashlib.sha256(...), sha256(...), or hashlib.new("sha256", ...)
+        # Matches hashlib.sha256(...), sha256(...), or hashlib.new("sha256", ...) / hashlib.new(name="md5")
         if isinstance(node.func, ast.Attribute):
             attr = node.func.attr.lower()
             if isinstance(node.func.value, ast.Name) and node.func.value.id == "hmac":
                 return None
             if attr in self.fast_hashes:
                 return attr
-            if attr == "new" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                alg = node.args[0].value.lower().replace("-", "_")
-                if alg in self.fast_hashes or alg in self.broken_hashes:
-                    return alg
+            if attr == "new":
+                alg_expr: ast.expr | None = node.args[0] if node.args else None
+                if alg_expr is None:
+                    for kw in node.keywords:
+                        if kw.arg == "name":
+                            alg_expr = kw.value
+                            break
+                if isinstance(alg_expr, ast.Constant) and isinstance(alg_expr.value, str):
+                    alg = alg_expr.value.lower().replace("-", "_")
+                    if alg in self.fast_hashes or alg in self.broken_hashes:
+                        return alg
         elif isinstance(node.func, ast.Name):
             name = node.func.id.lower()
             if name in self.fast_hashes:
@@ -544,13 +746,37 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 )
             )
 
+    @staticmethod
+    def _value_names_excluding_call_funcs(expr: ast.AST) -> set[str]:
+        """Collect variable names in `expr` without treating helper function call names (e.g. `digest(...)`) as secret vars."""
+        call_func_ids: set[int] = set()
+        for child in ast.walk(expr):
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                call_func_ids.add(id(child.func))
+        return {
+            n.id.lower()
+            for n in ast.walk(expr)
+            if isinstance(n, ast.Name) and id(n) not in call_func_ids
+        }
+
     def visit_Compare(self, node: ast.Compare) -> None:
-        if not self.is_test_file and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
-            right = node.comparators[0]
-            if not (isinstance(right, ast.Constant) and right.value in (None, "", b"")):
-                lhs_names = {n.id.lower() for n in ast.walk(node.left) if isinstance(n, ast.Name)}
-                rhs_names = {n.id.lower() for n in ast.walk(right) if isinstance(n, ast.Name)}
-                if _matches_any(lhs_names | rhs_names, self.secret_cmp_keywords):
+        if not self.is_test_file:
+            operands: list[ast.expr] = [node.left, *node.comparators]
+            for idx, op in enumerate(node.ops):
+                if not isinstance(op, (ast.Eq, ast.NotEq)):
+                    continue
+                lhs_expr = operands[idx]
+                rhs_expr = operands[idx + 1]
+                if (isinstance(rhs_expr, ast.Constant) and rhs_expr.value in (None, "", b"")) or (
+                    isinstance(lhs_expr, ast.Constant) and lhs_expr.value in (None, "", b"")
+                ):
+                    continue
+                lhs_names = self._value_names_excluding_call_funcs(lhs_expr)
+                rhs_names = self._value_names_excluding_call_funcs(rhs_expr)
+                all_names = lhs_names | rhs_names
+                if any(nm.endswith(EXAMPLE_VAR_SUFFIXES) for nm in all_names):
+                    continue
+                if _matches_any(all_names, self.secret_cmp_keywords):
                     self.findings.append(
                         Finding(
                             rule_id="PY-AUTH-004",
@@ -562,6 +788,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                             remediation="Compare digests, signatures, and tokens with hmac.compare_digest(a, b).",
                         )
                     )
+                    break
         self.generic_visit(node)
 
 
@@ -577,12 +804,10 @@ def _base_class_name(expr: ast.expr) -> str | None:
     return None
 
 
-def _is_safe_yaml_loader_s506(
+def _parse_cached_ast(
     file_path: pathlib.Path,
-    line: int,
     ast_cache: dict[pathlib.Path, ast.Module | None],
-) -> bool:
-    """Return True if a Ruff S506 finding uses BaseLoader/CBaseLoader or a same-file SafeLoader subclass."""
+) -> ast.Module | None:
     if file_path not in ast_cache:
         try:
             ast_cache[file_path] = ast.parse(
@@ -591,7 +816,53 @@ def _is_safe_yaml_loader_s506(
             )
         except (OSError, SyntaxError):
             ast_cache[file_path] = None
-    tree = ast_cache[file_path]
+    return ast_cache[file_path]
+
+
+def _is_benign_ruff_password_fp(
+    file_path: pathlib.Path,
+    line: int,
+    code: str,
+    ast_cache: dict[pathlib.Path, ast.Module | None],
+) -> bool:
+    """Filter classic Bandit S105/S106/S107 false positives (status enums like 'PASS', self-named env constants, OAuth metadata args)."""
+    tree = _parse_cached_ast(file_path, ast_cache)
+    if tree is None:
+        return False
+
+    for node in ast.walk(tree):
+        end_line = getattr(node, "end_lineno", None) or getattr(node, "lineno", 0)
+        start_line = getattr(node, "lineno", 0)
+        if not (start_line <= line <= end_line):
+            continue
+        if code == "S105" and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            val = node.value
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                sval = val.value.strip()
+                if sval.upper() in BENIGN_S105_LITERALS:
+                    return True
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for t in targets:
+                    if isinstance(t, ast.Name) and t.id == sval:
+                        return True
+        if code == "S106" and isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg in BENIGN_S106_KWARGS:
+                    return True
+        if code == "S107" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            all_args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+            if any(a.arg in BENIGN_S106_KWARGS for a in all_args):
+                return True
+    return False
+
+
+def _is_safe_yaml_loader_s506(
+    file_path: pathlib.Path,
+    line: int,
+    ast_cache: dict[pathlib.Path, ast.Module | None],
+) -> bool:
+    """Return True if a Ruff S506 finding uses BaseLoader/CBaseLoader or a same-file SafeLoader subclass."""
+    tree = _parse_cached_ast(file_path, ast_cache)
     if tree is None:
         return False
 
@@ -671,9 +942,11 @@ class PythonAdapter(LanguageAdapter):
     language = "python"
 
     def detect(self, root: pathlib.Path) -> bool:
-        if (root / "pyproject.toml").is_file() or (root / "setup.py").is_file():
-            return True
-        return any(root.glob("*.py")) or any((root / "src").glob("**/*.py"))
+        return has_repo_files(
+            root,
+            filenames=("pyproject.toml", "setup.py"),
+            suffixes=(".py",),
+        )
 
     def scan(
         self,
@@ -702,9 +975,7 @@ class PythonAdapter(LanguageAdapter):
 
         if no_external_sast:
             result.notes.append("External ruff S-scan skipped (--no-external-sast).")
-        elif _ruff_s_wired_in_precommit(root):
-            result.notes.append("External ruff S-scan skipped (already enforced via ruff-check + 'S' in pre-commit).")
-        elif py_files:
+        elif not _ruff_s_wired_in_precommit(root) and py_files:
             self._run_ruff_bandit(root, py_files, result)
 
         if with_deps_audit:
@@ -750,6 +1021,8 @@ class PythonAdapter(LanguageAdapter):
             if code in TEST_FIXTURE_RUFF_CODES and _is_python_test_path(rel, pathlib.Path(rel).name):
                 continue
             if code == "S506" and _is_safe_yaml_loader_s506(root / rel, line, ast_cache):
+                continue
+            if code in ("S105", "S106", "S107") and _is_benign_ruff_password_fp(root / rel, line, code, ast_cache):
                 continue
             result.findings.append(
                 Finding(

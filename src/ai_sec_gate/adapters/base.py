@@ -9,6 +9,37 @@ from typing import Any
 
 from ai_sec_gate.models import AdapterResult
 
+DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "site-packages",
+        "worktrees",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "out",
+        "_site",
+        ".next",
+        ".nuxt",
+        ".astro",
+        ".svelte-kit",
+        ".jekyll-cache",
+        ".parcel-cache",
+        ".turbo",
+        ".cache",
+        "vendor",
+        "coverage",
+        "scratch",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".gates",
+    }
+)
+
 
 class LanguageAdapter(abc.ABC):
     """Base interface implemented by every language security analyzer."""
@@ -108,6 +139,27 @@ def iter_source_files(
     return [entry for entry in iter_repo_files(root, ignore_dirs) if entry.name.endswith(suffixes)]
 
 
+def has_repo_files(
+    root: pathlib.Path,
+    *,
+    filenames: tuple[str, ...] = (),
+    suffixes: tuple[str, ...] = (),
+    ignore_dirs: set[str] | frozenset[str] = DEFAULT_IGNORE_DIRS,
+) -> bool:
+    """Return True if any non-ignored file in `root` (including subdirectories) matches names or suffixes."""
+    if not root.is_dir():
+        return False
+    for fname in filenames:
+        if (root / fname).is_file():
+            return True
+    name_set = set(filenames)
+    ign = set(ignore_dirs)
+    for entry in iter_repo_files(root, ign):
+        if (name_set and entry.name in name_set) or (suffixes and entry.name.endswith(suffixes)):
+            return True
+    return False
+
+
 def normalize_ident(name: str) -> str:
     """Normalize snake_case and camelCase identifiers for keyword matching."""
     return name.lower().replace("_", "").replace("-", "")
@@ -121,6 +173,61 @@ def matches_normalized(identifiers: set[str], keywords: list[str]) -> bool:
         if any(kw in norm_id for kw in norm_kws):
             return True
     return False
+
+
+PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
+    "YOUR_",
+    "YOUR-",
+    "MY-TOKEN",
+    "MY_TOKEN",
+    "MY-API-KEY",
+    "MY_API_KEY",
+    "REPLACE_",
+    "REPLACE-",
+    "CHANGE_ME",
+    "CHANGE-ME",
+    "REMOVE_ME",
+    "REMOVE-ME",
+    "EXAMPLE",
+    "PLACEHOLDER",
+    "TODO",
+    "DUMMY",
+    "INSERT_",
+    "<",
+    "${",
+    "$",
+)
+
+
+def is_placeholder_secret(val: str) -> bool:
+    """Return True if `val` is an obvious non-secret placeholder (e.g. 'your-token', 'remove-me')."""
+    stripped = val.strip()
+    if not stripped:
+        return True
+    if stripped.startswith(("$", "{", "<", "env:")):
+        return True
+    upper = stripped.upper()
+    return any(tok in upper for tok in PLACEHOLDER_SECRET_MARKERS)
+
+
+def strip_yaml_comments(text: str) -> str:
+    """Strip `#` comments outside quotes from YAML/config lines while preserving line count."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        in_single = False
+        in_double = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif ch == "#" and not in_single and not in_double:
+                if idx == 0 or line[idx - 1].isspace():
+                    cut = idx
+                    break
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
 
 
 def strip_c_comments(

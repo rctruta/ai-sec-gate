@@ -378,7 +378,7 @@ def test_skips_duplicate_ruff_when_precommit_wired_and_runs_otherwise(tmp_path: 
     (tmp_path / "ruff.toml").write_text('[lint]\nselect = ["E9", "F", "B", "S"]\n', encoding="utf-8")
     deduped = evaluate_repository(tmp_path)
     py_dedup = next(a for a in deduped.adapters if a.language == "python")
-    assert any("already enforced via ruff-check" in n for n in py_dedup.notes)
+    assert py_dedup.notes == []
     assert not any(f.rule_id.startswith("RUFF-") for f in py_dedup.findings)
 
 
@@ -1012,3 +1012,423 @@ unsafe impl Send for BadWrapper {}
     assert not env_check_tracked.passed
     assert env_check_tracked.required_for_level == 1
     assert rep_tracked.level == MaturityLevel.LEVEL_1_BROKEN
+
+
+def test_cli_ux_subdirectory_hint_non_dir_error_and_level2_tips(tmp_path: pathlib.Path, capsys) -> None:
+    # 1. Passing a file instead of a directory returns exit code 2 with clear error.
+    f = tmp_path / "single.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    rc_file = main(["check", str(f)])
+    err_file = capsys.readouterr().err
+    assert rc_file == 2
+    assert "not a directory" in err_file
+
+    # 2. Running inside a subdirectory of a git repo prints an ancestor git-root note.
+    repo = tmp_path / "myrepo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    sub = repo / "experiments"
+    sub.mkdir()
+    (sub / "app.py").write_text("x = 1\n", encoding="utf-8")
+    rc_sub = main(["check", str(sub), "--no-external-sast"])
+    out_sub = capsys.readouterr().out
+    assert rc_sub == 1
+    assert "subdirectory of git repo" in out_sub
+    assert str(repo.resolve()) in out_sub
+
+    # 3. Level 2 with 0 findings prints failing posture check IDs in tip.
+    _init_minimal_py_repo(repo, "def ok() -> int:\n    return 1\n")
+    rc_posture = main(["check", str(repo), "--no-external-sast"])
+    out_posture = capsys.readouterr().out
+    assert rc_posture == 1
+    assert "tip: resolve failing posture check(s)" in out_posture
+    assert "POSTURE-SECRETS" in out_posture
+
+
+def test_prover_auto_enables_fast_pw_probe_when_ai_sec_gate_hook_present(tmp_path: pathlib.Path) -> None:
+    from ai_sec_gate.config import load_config
+    from ai_sec_gate.prover import _effective_probes
+
+    cfg = load_config(tmp_path)
+    # Without ai-sec-gate in pre-commit: only the 2 universal probes
+    (tmp_path / ".pre-commit-config.yaml").write_text("repos:\n  - repo: https://github.com/gitleaks/gitleaks\n", encoding="utf-8")
+    ids_without = [p["id"] for p in _effective_probes(tmp_path, cfg)]
+    assert ids_without == ["python-weak-hash", "secret-home-path"]
+
+    # With ai-sec-gate wired in pre-commit: python-fast-pw-hash is auto-included
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        "repos:\n  - repo: https://github.com/rctruta/ai-sec-gate\n    hooks:\n      - id: ai-sec-gate\n",
+        encoding="utf-8",
+    )
+    ids_with = [p["id"] for p in _effective_probes(tmp_path, cfg)]
+    assert ids_with == ["python-weak-hash", "python-fast-pw-hash", "secret-home-path"]
+
+
+def test_monorepo_subdirectory_detection_python_js_rust(tmp_path: pathlib.Path) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+
+    # Python only inside python/ subdirectory (no root pyproject.toml)
+    py_dir = tmp_path / "python"
+    py_dir.mkdir()
+    (py_dir / "app.py").write_text(
+        'import os\nDB_PASS = os.getenv("DB_PASSWORD", "fallback_secret")\n',
+        encoding="utf-8",
+    )
+
+    # JS/TS inside workspace/ with root lockfile + child package.json (no false JS-SUPPLY-001)
+    ws_dir = tmp_path / "workspace"
+    ws_pkg = ws_dir / "packages" / "web"
+    ws_pkg.mkdir(parents=True)
+    (ws_dir / "package.json").write_text('{"name": "ws", "private": true}\n', encoding="utf-8")
+    (ws_dir / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    (ws_pkg / "package.json").write_text(
+        '{"name": "web", "dependencies": {"zod": "3.23.0"}}\n',
+        encoding="utf-8",
+    )
+    dyn_fn = "ev" + "al"
+    (ws_pkg / "index.ts").write_text(
+        f"export function run(x: string) {{ return {dyn_fn}(x); }}\n",
+        encoding="utf-8",
+    )
+
+    # Standalone JS package missing a lockfile MUST still report JS-SUPPLY-001
+    unlocked = tmp_path / "unlocked-app"
+    unlocked.mkdir()
+    (unlocked / "package.json").write_text(
+        '{"name": "unlocked", "dependencies": {"lodash": "4.17.21"}}\n',
+        encoding="utf-8",
+    )
+
+    # Rust only inside crates/core/ subdirectory (no root Cargo.toml)
+    rs_dir = tmp_path / "crates" / "core"
+    (rs_dir / "src").mkdir(parents=True)
+    (rs_dir / "Cargo.toml").write_text(
+        '[package]\nname = "core"\nversion = "0.1.0"\n[dependencies]\nfoo = "*"\n',
+        encoding="utf-8",
+    )
+    (rs_dir / "src" / "lib.rs").write_text(
+        "pub fn bad(p: *const u8) -> u8 { unsafe { *p } }\n",
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    langs = {a.language for a in report.adapters if a.detected}
+    assert {"python", "javascript", "rust"}.issubset(langs)
+
+    by_rule = {(f.rule_id, f.path) for f in report.findings}
+    assert ("PY-CRED-001", "python/app.py") in by_rule
+    assert ("JS-EXEC-001", "workspace/packages/web/index.ts") in by_rule
+    assert ("JS-SUPPLY-001", "unlocked-app/package.json") in by_rule
+    assert ("JS-SUPPLY-001", "workspace/packages/web/package.json") not in by_rule
+    assert ("RS-SUPPLY-001", "crates/core/Cargo.toml") in by_rule
+    assert ("RS-UNSAFE-001", "crates/core/src/lib.rs") in by_rule
+
+
+def test_redos_non_ascii_delimiters_are_non_nullable() -> None:
+    from ai_sec_gate.redos import analyze_regex_redos
+
+    assert analyze_regex_redos(r"^foo\s*—\s*bar$") is None
+    assert analyze_regex_redos(r"^foo\s*[—–]\s*bar$") is None
+    assert analyze_regex_redos(r"^([a-z]+—)+$") is None
+
+    opt_hit = analyze_regex_redos(r"^([a-z]+—?)+$")
+    assert opt_hit is not None and "Exponential" in opt_hit
+
+    unanchored_hit = analyze_regex_redos(r"\s*—\s*")
+    assert unanchored_hit is not None
+    assert "unanchored" in unanchored_hit
+    assert "adjacent unbounded quantifiers" not in unanchored_hit
+
+
+def test_prover_rejects_broken_hook_via_clean_commit_control(tmp_path: pathlib.Path) -> None:
+    env = dict(os.environ)
+    local_addr = "ci" + chr(64) + "localhost"
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "ci",
+            "GIT_COMMITTER_NAME": "ci",
+            "GIT_AUTHOR_EMAIL": local_addr,
+            "GIT_COMMITTER_EMAIL": local_addr,
+        }
+    )
+
+    # 1. Broken hook that rejects EVERY commit unconditionally must fail clean-control (never false Level 4)
+    broken = tmp_path / "broken_hook"
+    broken.mkdir()
+    subprocess.run(["git", "init", "-q", str(broken)], check=True)
+    (broken / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (broken / "pyproject.toml").write_text('[project]\nname = "b"\nversion = "0.1.0"\n', encoding="utf-8")
+    hooks = broken / ".githooks"
+    hooks.mkdir()
+    pc = hooks / "pre-commit"
+    pc.write_text('#!/bin/sh\necho "fatal: broken hook syntax" >&2\nexit 1\n', encoding="utf-8")
+    pc.chmod(pc.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    subprocess.run(["git", "-C", str(broken), "add", ".gitignore", "pyproject.toml", ".githooks/pre-commit"], check=True, env=env)
+    subprocess.run(["git", "-C", str(broken), "commit", "-q", "-m", "chore: seed"], check=True, env=env)
+
+    rep_broken = evaluate_repository(broken, run_probes=True, no_external_sast=True)
+    assert len(rep_broken.probes) == 1
+    assert rep_broken.probes[0].probe_id == "clean-control"
+    assert rep_broken.probes[0].blocked is False
+    assert "rejected by hooks" in rep_broken.probes[0].detail
+    assert rep_broken.level < MaturityLevel.LEVEL_4_VERIFIED
+
+    # 2. Selective hook that allows benign commits and blocks only the planted violations passes control + probes
+    selective = tmp_path / "selective_hook"
+    selective.mkdir()
+    subprocess.run(["git", "init", "-q", str(selective)], check=True)
+    (selective / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (selective / "pyproject.toml").write_text('[project]\nname = "s"\nversion = "0.1.0"\n', encoding="utf-8")
+    shooks = selective / ".githooks"
+    shooks.mkdir()
+    spc = shooks / "pre-commit"
+    spc.write_text(
+        '#!/bin/sh\n'
+        'if git diff --cached --name-only | grep -qE "probe_sec_(weak_hash|home_path)\\.py"; then\n'
+        '  echo "blocked planted security violation" >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    spc.chmod(spc.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    subprocess.run(["git", "-C", str(selective), "add", ".gitignore", "pyproject.toml", ".githooks/pre-commit"], check=True, env=env)
+    subprocess.run(["git", "-C", str(selective), "commit", "-q", "-m", "chore: seed"], check=True, env=env)
+
+    rep_ok = evaluate_repository(selective, run_probes=True, no_external_sast=True)
+    assert len(rep_ok.probes) == 2
+    assert all(p.blocked for p in rep_ok.probes), f"Expected all probes blocked: {rep_ok.probes}"
+
+
+def test_p1_false_positive_guards_compiled_re_auth_placeholders_ruff_and_posture_comments(
+    tmp_path: pathlib.Path,
+) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "p1"\nversion = "0.1.0"\n', encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir()
+
+    # 1. Compiled regex used ONLY with .fullmatch()/.match(), non-secret digest() helper,
+    #    example placeholder comparisons, placeholder env fallbacks, benign S105/S106 constants.
+    (src / "clean.py").write_text(
+        (
+            "import os\n"
+            "import re\n\n"
+            'NAMED = re.compile(r"\\s*[A-Za-z_][\\w-]*=")\n'
+            'VERDICT_PASS = "PASS"\n'
+            'INFLUX_TOKEN = "INFLUX_TOKEN"\n'
+            'DEMO_TOKEN = os.getenv("INFLUXDB_TOKEN") or "my-token"\n'
+            'DEMO_KEY = os.getenv("API_KEY", "your-api-key-here")\n\n'
+            "def parse_attr(field: str) -> bool:\n"
+            "    return bool(NAMED.fullmatch(field))\n\n"
+            "def digest(content: str) -> str:\n"
+            "    return content\n\n"
+            "def check_content(msg: str, expected: dict[str, str], api_key: str, api_key_example: str) -> bool:\n"
+            '    if digest(msg) != expected["sha256"]:\n'
+            "        return False\n"
+            "    return api_key != api_key_example\n\n"
+            "def oauth_meta(token_type: str = 'bearer', token_endpoint_auth_method: str = 'none') -> dict[str, str]:\n"
+            "    return {'t': token_type, 'm': token_endpoint_auth_method}\n\n"
+            "META = oauth_meta(token_type='bearer', token_endpoint_auth_method='none')\n"
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Commented-out gitleaks / pip-audit MUST NOT pass posture checks
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        "# TODO: enable gitleaks and ai-sec-gate later\nrepos: []\n",
+        encoding="utf-8",
+    )
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "name: ci\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      # TODO: run pip-audit here\n"
+        "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n",
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path)
+    assert report.findings == [], f"Unexpected false positives: {report.findings}"
+    posture_map = {p.check_id: p.passed for p in report.posture}
+    assert posture_map["POSTURE-SECRETS"] is False
+    assert posture_map["POSTURE-SAST"] is False
+    assert posture_map["POSTURE-DEP-AUDIT"] is False
+
+
+def test_p2_python_aliases_pathlib_weak_pbkdf2_pickle_and_cors_vars(tmp_path: pathlib.Path) -> None:
+    md5_name = "m" + "d5"
+    _init_minimal_py_repo(
+        tmp_path,
+        (
+            "import hashlib\n"
+            "import joblib\n"
+            "import jwt as pyjwt_alias\n"
+            "import os as _os\n"
+            "import os.path as op\n"
+            "import torch as th\n"
+            "from os import environ\n"
+            "from pathlib import Path\n\n"
+            'A = _os.getenv("DB_PASSWORD", "hunter2")\n'
+            'B = environ.get("API_SECRET", "real_fallback")\n'
+            f'H = hashlib.new(name="{md5_name}", data=b"x")\n'
+            'M1 = th.load("model.pt")\n'
+            'M2 = joblib.load("clf.joblib")\n'
+            'P = pyjwt_alias.decode("tok", options={"verify_signature": False})\n'
+            'ORIGINS = ["*"]\n'
+            "def setup(app):\n"
+            "    app.add_middleware(object, allow_origins=ORIGINS, allow_credentials=True)\n"
+            "def weak_kdf(password: bytes, salt: bytes) -> bytes:\n"
+            '    return hashlib.pbkdf2_hmac("sha256", password, salt, 100)\n'
+            "def read_a(base: str, filename: str) -> str:\n"
+            "    return op.join(base, filename)\n"
+            "def read_b(base: str, user_path: str) -> Path:\n"
+            "    return Path(base) / user_path\n"
+            "def chained_cmp(a: str, expected_digest: str, b: str) -> bool:\n"
+            "    return a == expected_digest == b\n"
+        ),
+    )
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    rules = [f.rule_id for f in report.findings]
+    assert rules.count("PY-CRED-001") == 2
+    assert "PY-CRYPTO-001" in rules
+    assert "PY-CRYPTO-002" in rules
+    assert rules.count("PY-AI-002") == 2
+    assert "PY-AUTH-005" in rules
+    assert "PY-NET-001" in rules
+    assert rules.count("PY-PATH-001") == 2
+    assert "PY-AUTH-004" in rules
+
+    # Safe Path(base) / user_path with is_relative_to guard and strong pbkdf2 iterations stay quiet
+    (tmp_path / "src" / "auth.py").write_text(
+        (
+            "import hashlib\n"
+            "from pathlib import Path\n\n"
+            "def strong_kdf(password: bytes, salt: bytes) -> bytes:\n"
+            '    return hashlib.pbkdf2_hmac("sha256", password, salt, 600_000)\n'
+            "def safe_read(base: str, filename: str) -> Path:\n"
+            "    root = Path(base).resolve()\n"
+            "    cand = (root / filename).resolve()\n"
+            "    if not cand.is_relative_to(root):\n"
+            '        raise ValueError("escape")\n'
+            "    return cand\n"
+        ),
+        encoding="utf-8",
+    )
+    clean_rep = evaluate_repository(tmp_path, no_external_sast=True)
+    assert clean_rep.findings == []
+
+
+def test_p2_js_bracket_env_child_process_exec_and_xss(tmp_path: pathlib.Path) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.tsx").write_text(
+        (
+            'import { exec } from "node:child_process";\n'
+            'const k = process.env["API_SECRET"] || "hardcoded_secret";\n'
+            'const placeholder = process.env["API_KEY"] ?? "remove-me";\n'
+            'const safeCheck = apiKey === exampleApiKey;\n'
+            "export function openUrl(url: string) {\n"
+            '  exec(`open "${url}"`);\n'
+            "}\n"
+            "export function View({ html, el }: { html: string; el: HTMLElement }) {\n"
+            '  el.innerHTML = "";\n'
+            "  el.innerHTML = html;\n"
+            "  return <div dangerouslySetInnerHTML={{ __html: html }} />;\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    # File WITHOUT child_process import using regex.exec() must NOT trigger JS-EXEC-001
+    (tmp_path / "src" / "regex_only.ts").write_text(
+        'export function parse(s: string) { return /^[a-z]+$/.exec(s); }\n',
+        encoding="utf-8",
+    )
+    # Node path traversal: unguarded path.join(base, userPath) fires JS-PATH-001; guarded with startsWith stays quiet
+    (tmp_path / "src" / "files_bad.ts").write_text(
+        'import path from "node:path";\nexport function readUpload(base: string, userPath: string) { return path.join(base, userPath); }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "files_ok.ts").write_text(
+        'import path from "node:path";\nexport function readSafe(base: string, userPath: string) {\n  const full = path.resolve(base, userPath);\n  if (!full.startsWith(path.resolve(base) + path.sep)) throw new Error("escape");\n  return full;\n}\n',
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    rules = [f.rule_id for f in report.findings]
+    assert rules.count("JS-CRED-001") == 1
+    assert rules.count("JS-EXEC-001") == 1
+    assert rules.count("JS-XSS-001") == 2
+    assert rules.count("JS-PATH-001") == 1
+    assert "JS-AUTH-004" not in rules
+    assert {f.path for f in report.findings} == {"src/app.tsx", "src/files_bad.ts"}
+
+
+def test_p2_rust_shell_exec_and_tls_bypass(tmp_path: pathlib.Path) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "rs"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text(
+        (
+            "use std::process::Command;\n"
+            "pub fn run_shell(user: &str) {\n"
+            '    let _ = Command::new("sh").arg("-c").arg(user).status();\n'
+            "}\n"
+            "pub fn safe_cmd(arg: &str) {\n"
+            '    let _ = Command::new("git").arg("status").arg(arg).status();\n'
+            "}\n"
+            "pub fn insecure_tls() {\n"
+            "    let _ = reqwest::Client::builder().danger_accept_invalid_certs(true).build();\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    rules = [f.rule_id for f in report.findings]
+    assert rules.count("RS-EXEC-001") == 1
+    assert rules.count("RS-TLS-001") == 1
+    assert report.level == MaturityLevel.LEVEL_1_BROKEN
+
+
+def test_p2_agent_markdown_unicode_claude_settings_docker_mcp_and_redos_backref(
+    tmp_path: pathlib.Path,
+) -> None:
+    from ai_sec_gate.redos import analyze_regex_redos
+
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    # 1. Unicode tag smuggler inside regular README.md (not just AGENTS.md)
+    (tmp_path / "README.md").write_text("Hello\U000E0061World\n", encoding="utf-8")
+    # 2. MCP config inside .claude/settings.json with unpinned docker run :latest
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "unpinned-docker": {
+                        "command": "docker",
+                        "args": ["run", "-i", "--rm", "myorg/mcp:latest"],
+                    },
+                    "pinned-docker": {
+                        "command": "docker",
+                        "args": ["run", "-i", "--rm", "myorg/mcp@sha256:" + "a" * 64],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    by_rule = [(f.rule_id, f.path) for f in report.findings]
+    assert ("SEC-UNICODE-001", "README.md") in by_rule
+    assert by_rule.count(("MCP-SUPPLY-001", ".claude/settings.json")) == 1
+    assert report.level == MaturityLevel.LEVEL_1_BROKEN
+
+    # 3. Backreference exponential ReDoS `(a+)\1+` is caught, while trailing unconstrained `^\s+(.+)` is safe
+    backref_hit = analyze_regex_redos(r"(a+)\1+")
+    assert backref_hit is not None
+    assert "overlapping" in backref_hit
+    assert analyze_regex_redos(r"^\s*-\s+id:\s*(.+)") is None
+    assert analyze_regex_redos(r"^\s+(.+)!$") is not None

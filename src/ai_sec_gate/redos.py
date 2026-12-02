@@ -42,6 +42,7 @@ class _Node:
     branches: list[list[_Node]] = field(default_factory=list)
     atomic: bool = False
     lookaround: bool = False
+    is_backref: bool = False
     anchor_kind: str = ""
     quant: _Quant = field(default_factory=_Quant)
 
@@ -115,7 +116,7 @@ def _escape_chars(esc: str) -> tuple[str, frozenset[str]]:
         return ("atom", frozenset("\n"))
     if esc == "r":
         return ("atom", frozenset("\r"))
-    return ("atom", frozenset([esc]) & PROBE_ALPHABET)
+    return ("atom", frozenset([esc]))
 
 
 def _parse_char_class(pattern: str, start: int) -> tuple[frozenset[str], int]:
@@ -170,8 +171,7 @@ def _parse_char_class(pattern: str, start: int) -> tuple[frozenset[str], int]:
             i += 1
             continue
 
-        if ch in PROBE_ALPHABET:
-            chars.add(ch)
+        chars.add(ch)
         prev_lit = ch
         i += 1
 
@@ -227,6 +227,7 @@ def _parse_quantifier(pattern: str, idx: int) -> tuple[_Quant | None, int]:
 def _parse_regex(pattern: str) -> _Node:
     root = _Node(kind="group", branches=[[]])
     stack: list[_Node] = [root]
+    captured_groups: list[_Node] = []
     n = len(pattern)
     i = 0
 
@@ -236,8 +237,14 @@ def _parse_regex(pattern: str) -> _Node:
 
         if ch == "\\":
             if i + 1 < n:
-                kind, cset = _escape_chars(pattern[i + 1])
-                node = _Node(kind=kind, chars=cset, anchor_kind=pattern[i + 1] if kind == "anchor" else "")
+                esc_ch = pattern[i + 1]
+                if "1" <= esc_ch <= "9":
+                    grp_idx = int(esc_ch) - 1
+                    ref_chars = captured_groups[grp_idx].all_chars if grp_idx < len(captured_groups) else PROBE_ALPHABET
+                    node = _Node(kind="atom", chars=ref_chars, is_backref=True)
+                else:
+                    kind, cset = _escape_chars(esc_ch)
+                    node = _Node(kind=kind, chars=cset, anchor_kind=esc_ch if kind == "anchor" else "")
                 i += 2
             else:
                 node = _Node(kind="atom", chars=frozenset("\\"))
@@ -274,21 +281,26 @@ def _parse_regex(pattern: str) -> _Node:
         if ch == "(":
             atomic = False
             lookaround = False
+            capturing = True
             i += 1
             if i < n and pattern[i] == "?":
                 if pattern.startswith("?>", i):
                     atomic = True
+                    capturing = False
                     i += 2
                 elif pattern.startswith(("?=", "?!", "?<=", "?<!"), i):
                     lookaround = True
+                    capturing = False
                     i += 3 if pattern.startswith(("?<=", "?<!"), i) else 2
                 elif pattern.startswith("?:", i):
+                    capturing = False
                     i += 2
                 elif pattern.startswith("?P<", i) or pattern.startswith("?<", i):
                     end_gt = pattern.find(">", i)
                     i = (end_gt + 1) if end_gt != -1 else (i + 2)
                 else:
                     # Inline flags like `(?i)` or `(?m:...)`
+                    capturing = False
                     j = i + 1
                     while j < n and pattern[j] in "aiLmsux-":
                         j += 1
@@ -298,6 +310,8 @@ def _parse_regex(pattern: str) -> _Node:
                     if j < n and pattern[j] == ":":
                         i = j + 1
             grp = _Node(kind="group", branches=[[]], atomic=atomic, lookaround=lookaround)
+            if capturing:
+                captured_groups.append(grp)
             stack.append(grp)
             continue
 
@@ -316,7 +330,7 @@ def _parse_regex(pattern: str) -> _Node:
                 stack[-1].branches[-1].append(grp)
             continue
 
-        node = _Node(kind="atom", chars=frozenset([ch]) & PROBE_ALPHABET)
+        node = _Node(kind="atom", chars=frozenset([ch]))
         i += 1
         q, i = _parse_quantifier(pattern, i)
         if q:
@@ -412,6 +426,38 @@ def _seq_has_unanchored_leading_scan(seq: list[_Node]) -> bool:
     return False
 
 
+def _tail_has_unbounded_backtracking(node: _Node) -> bool:
+    """Return True if `node` itself or the trailing element of any branch is unbounded-backtracking."""
+    if node.atomic or node.lookaround:
+        return False
+    if node.quant.is_unbounded_backtracking:
+        return True
+    if node.kind == "group":
+        for br in node.branches:
+            for child in reversed(br):
+                if _tail_has_unbounded_backtracking(child):
+                    return True
+                if not child.is_nullable:
+                    break
+    return False
+
+
+def _head_has_unbounded_backtracking(node: _Node) -> bool:
+    """Return True if `node` itself or the leading element of any branch is unbounded-backtracking."""
+    if node.atomic or node.lookaround:
+        return False
+    if node.quant.is_unbounded_backtracking:
+        return True
+    if node.kind == "group":
+        for br in node.branches:
+            for child in br:
+                if _head_has_unbounded_backtracking(child):
+                    return True
+                if not child.is_nullable:
+                    break
+    return False
+
+
 def _check_sequence_polynomial(
     seq: list[_Node],
     *,
@@ -421,7 +467,7 @@ def _check_sequence_polynomial(
     """Detect O(N^2) overlapping adjacent unbounded quantifiers or unanchored leading scans."""
     # 1. Overlapping adjacent unbounded non-possessive quantifiers (separated only by nullable tokens)
     for i, left in enumerate(seq):
-        if not left.quant.is_unbounded_backtracking or left.atomic or left.lookaround:
+        if not _tail_has_unbounded_backtracking(left):
             continue
         left_chars = left.last_chars
         if not left_chars:
@@ -430,8 +476,9 @@ def _check_sequence_polynomial(
             right = seq[j]
             if right.kind == "anchor" and right.anchor_kind in ("b", "B", "^", "$", "A", "Z"):
                 break
-            if right.quant.is_unbounded_backtracking and not right.atomic and not right.lookaround:
-                if left_chars & right.first_chars:
+            if _head_has_unbounded_backtracking(right):
+                has_trailing_constraint = (j + 1 < len(seq)) or not is_top_level or right.is_backref
+                if has_trailing_constraint and (left_chars & right.first_chars):
                     return (
                         "Polynomial O(N^2) ReDoS: adjacent unbounded quantifiers have overlapping character classes "
                         "(use possessive `*+`/`++` or a required non-overlapping delimiter)."

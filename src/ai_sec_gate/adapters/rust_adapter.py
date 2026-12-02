@@ -11,6 +11,8 @@ from typing import Any
 
 from ai_sec_gate.adapters.base import (
     LanguageAdapter,
+    has_repo_files,
+    iter_repo_files,
     iter_source_files,
     matches_normalized,
     strip_c_comments,
@@ -36,6 +38,12 @@ RS_SPLIT_LEFT_RE = re.compile(r"[;,({?&|\n]|(?<!:):(?!:)")
 RS_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|\n]|(?<!:):(?!:)")
 RS_REGEX_NEW_RE = re.compile(
     r"\bRegex\s*+::\s*+new\s*+\(\s*+(?:r#*\"([^\n\"]{1,500}+)\"#*|\"((?:\\.|[^\"\\\n]){1,500}+)\")"
+)
+RS_SHELL_CMD_RE = re.compile(
+    r"\bCommand\s*+::\s*+new\s*+\(\s*+\"(?:sh|bash|zsh|dash|cmd(?:\.exe)?|powershell(?:\.exe)?)\"\s*+\)"
+)
+RS_TLS_BYPASS_RE = re.compile(
+    r"\.\s*+danger_accept_invalid_(?:certs|hostnames)\s*+\(\s*+true\s*+\)"
 )
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
@@ -69,25 +77,29 @@ def _blank_cfg_test_modules(source: str) -> str:
     return "".join(chars)
 
 
-def _discover_cargo_manifests(root: pathlib.Path) -> list[pathlib.Path]:
+def _discover_cargo_manifests(root: pathlib.Path, ignore_dirs: set[str] | None = None) -> list[pathlib.Path]:
+    manifests: list[pathlib.Path] = []
     root_manifest = root / "Cargo.toml"
-    if not root_manifest.is_file():
-        return []
-    manifests = [root_manifest]
-    try:
-        data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return manifests
+    if root_manifest.is_file():
+        manifests.append(root_manifest)
+        try:
+            data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
 
-    members = data.get("workspace", {}).get("members", [])
-    if isinstance(members, list):
-        for pattern in members:
-            if not isinstance(pattern, str):
-                continue
-            for match in sorted(root.glob(pattern)):
-                candidate = match / "Cargo.toml" if match.is_dir() else match
-                if candidate.is_file() and candidate not in manifests:
-                    manifests.append(candidate)
+        members = data.get("workspace", {}).get("members", [])
+        if isinstance(members, list):
+            for pattern in members:
+                if not isinstance(pattern, str):
+                    continue
+                for match in sorted(root.glob(pattern)):
+                    candidate = match / "Cargo.toml" if match.is_dir() else match
+                    if candidate.is_file() and candidate not in manifests:
+                        manifests.append(candidate)
+
+    for entry in iter_repo_files(root, ignore_dirs if ignore_dirs is not None else set()):
+        if entry.name == "Cargo.toml" and entry not in manifests:
+            manifests.append(entry)
     return manifests
 
 
@@ -175,7 +187,11 @@ class RustAdapter(LanguageAdapter):
     language = "rust"
 
     def detect(self, root: pathlib.Path) -> bool:
-        return (root / "Cargo.toml").is_file()
+        return has_repo_files(
+            root,
+            filenames=("Cargo.toml",),
+            suffixes=(".rs",),
+        )
 
     def scan(
         self,
@@ -188,7 +204,7 @@ class RustAdapter(LanguageAdapter):
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
         rs_files = iter_source_files(root, (".rs",), ignore_dirs)
-        manifests = _discover_cargo_manifests(root)
+        manifests = _discover_cargo_manifests(root, ignore_dirs)
         result = AdapterResult(language=self.language, detected=True, files_scanned=len(rs_files))
 
         for manifest in manifests:
@@ -290,12 +306,13 @@ class RustAdapter(LanguageAdapter):
         cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
 
         uses_backtracking_regex_crate = "fancy_regex" in prod_raw or "pcre2" in prod_raw
+        needs_no_comments = uses_backtracking_regex_crate or "Command" in prod_raw
         no_comments = (
             strip_c_comments(prod_raw, blank_strings=False, single_quote_strings=False)
-            if uses_backtracking_regex_crate
+            if needs_no_comments
             else ""
         )
-        nc_lines = no_comments.splitlines() if uses_backtracking_regex_crate else []
+        nc_lines = no_comments.splitlines() if needs_no_comments else []
         raw_lines = prod_raw.splitlines()
         st_lines = structural.splitlines()
         rs_scopes = _compute_rs_fn_scopes(st_lines)
@@ -320,6 +337,35 @@ class RustAdapter(LanguageAdapter):
                             )
                         )
                         break
+
+            # 0b. Shell command invocation (RS-EXEC-001) & TLS certificate bypass (RS-TLS-001)
+            if idx < len(nc_lines) and "Command" in nc_lines[idx] and RS_SHELL_CMD_RE.search(nc_lines[idx]):
+                cmd_window = "\n".join(nc_lines[idx : min(len(nc_lines), idx + 4)])
+                if '"-c"' in cmd_window or '"/C"' in cmd_window or '"/c"' in cmd_window or '"-Command"' in cmd_window:
+                    findings.append(
+                        Finding(
+                            rule_id="RS-EXEC-001",
+                            severity="HIGH",
+                            language=self.language,
+                            path=rel,
+                            line=lineno,
+                            message="Shell command invocation via `Command::new(shell)` with `-c`/`/C` enables command injection.",
+                            remediation="Invoke the target binary directly with `Command::new(prog).args([...])` instead of through a shell.",
+                        )
+                    )
+
+            if "danger_accept_invalid_" in st_line and RS_TLS_BYPASS_RE.search(st_line):
+                findings.append(
+                    Finding(
+                        rule_id="RS-TLS-001",
+                        severity="HIGH",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="TLS certificate or hostname verification disabled (`danger_accept_invalid_certs/hostnames(true)`).",
+                        remediation="Remove `danger_accept_invalid_certs(true)` and trust a custom root CA certificate if needed.",
+                    )
+                )
 
             # 1. Undocumented unsafe blocks / impls (RS-UNSAFE-001; matches clippy::undocumented_unsafe_blocks)
             if UNSAFE_BLOCK_OR_IMPL_RE.search(st_line) and not _has_safety_comment(raw_lines, idx):

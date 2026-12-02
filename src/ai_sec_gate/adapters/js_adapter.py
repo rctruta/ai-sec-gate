@@ -10,7 +10,9 @@ from typing import Any
 
 from ai_sec_gate.adapters.base import (
     LanguageAdapter,
-    iter_source_files,
+    has_repo_files,
+    is_placeholder_secret,
+    iter_repo_files,
     matches_normalized,
     normalize_ident,
     strip_c_comments,
@@ -34,6 +36,15 @@ JS_EQ_OP_RE = re.compile(r"(?<![=!<>])(?:===|!==|==|!=)(?!=)")
 EXPR_SPLIT_LEFT_RE = re.compile(r"[;,({?&|:\n]")
 EXPR_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
 EXEC_DANGER_RE = re.compile(r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bshell\s*:\s*true\b)")
+CHILD_PROCESS_IMPORT_RE = re.compile(r"\b(?:node:)?child_process\b")
+CHILD_PROCESS_EXEC_RE = re.compile(
+    r"(?:(?<!\.)\bexec(?:Sync)?\s*+\(|\b(?:cp|child_process|childProcess)\s*+\.\s*+exec(?:Sync)?\s*+\()"
+)
+XSS_DANGEROUS_HTML_RE = re.compile(r"\bdangerouslySetInnerHTML\b")
+XSS_INNER_HTML_RE = re.compile(r"\.\s*+innerHTML\s*+=(?!=)\s*+(?!['\"`]\s*+['\"`])")
+JS_PATH_JOIN_RE = re.compile(r"\bpath\s*+\.\s*+(?:join|resolve)\s*+\(([^()]{1,240}+)\)")
+JS_PATH_GUARD_RE = re.compile(r"\b(?:startsWith|basename|relative)\s*+\(")
+JS_EXAMPLE_IDENT_HINTS = ("example", "placeholder", "default", "sample", "template")
 TLS_BYPASS_PROP_RE = re.compile(r"\brejectUnauthorized\s*:\s*false\b")
 TLS_BYPASS_ENV_RE = re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"`]?0['\"`]?")
 JWT_DECODE_RE = re.compile(r"\b(?:jwt\s*+\.\s*+decode|decodeJwt)\s*+\(")
@@ -42,7 +53,7 @@ JWT_ALG_NONE_RE = re.compile(r"\balgorithms\s*+:\s*+\[[^\]]{0,120}?['\"`][Nn][Oo
 CORS_CRED_RE = re.compile(r"\bcredentials\s*+:\s*+true\b")
 CORS_WILDCARD_RE = re.compile(r"\borigin\s*+:\s*+(?:true\b|['\"`]\*['\"`])")
 ENV_FALLBACK_RE = re.compile(
-    r"\bprocess\s*+\.\s*+env\s*+\.\s*+([A-Za-z_][A-Za-z0-9_]*+)\s*+(?:\|\||\?\?)\s*+(['\"`])([^'\"`\n]{1,200}+)\2"
+    r"\bprocess\s*+\.\s*+env(?:\s*+\.\s*+([A-Za-z_][A-Za-z0-9_]*+)|\[\s*+(['\"`])([A-Za-z_][A-Za-z0-9_]*+)\2\s*+\])\s*+(?:\|\||\?\?)\s*+(['\"`])([^'\"`\n]{1,200}+)\4"
 )
 REGEXP_CTOR_RE = re.compile(r"\bRegExp\s*+\(\s*+(['\"`])((?:\\.|(?!\1)[^\\\n]){1,500}+)\1")
 REGEX_PRECEDERS = frozenset("=(,[!:&|?{;~+-")
@@ -126,6 +137,8 @@ def _is_js_test_or_minified(rel: str, name: str) -> bool:
     lower = name.lower()
     if lower.endswith(MINIFIED_SUFFIXES):
         return True
+    if lower.startswith("test_"):
+        return True
     return any(tok in lower for tok in (".test.", ".spec.", "_test."))
 
 
@@ -208,11 +221,27 @@ def _package_json_has_dependencies(pkg_path: pathlib.Path) -> bool:
     return False
 
 
+def _has_lockfile_in_ancestors(pkg_dir: pathlib.Path, root: pathlib.Path) -> bool:
+    """Return True if any supported JS lockfile exists in `pkg_dir` or an ancestor up to `root`."""
+    resolved_root = root.resolve()
+    cur = pkg_dir.resolve()
+    while True:
+        if any((cur / lf).is_file() for lf in LOCKFILES):
+            return True
+        if cur == resolved_root or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
 class JavaScriptAdapter(LanguageAdapter):
     language = "javascript"
 
     def detect(self, root: pathlib.Path) -> bool:
-        return (root / "package.json").is_file()
+        return has_repo_files(
+            root,
+            filenames=("package.json",),
+            suffixes=(".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"),
+        )
 
     def scan(
         self,
@@ -224,21 +253,26 @@ class JavaScriptAdapter(LanguageAdapter):
         no_external_sast: bool = False,
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
-        js_files = iter_source_files(root, (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"), ignore_dirs)
+        repo_files = iter_repo_files(root, ignore_dirs)
+        js_suffixes = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
+        js_files = [p for p in repo_files if p.name.endswith(js_suffixes)]
+        pkg_manifests = [p for p in repo_files if p.name == "package.json"]
         result = AdapterResult(language=self.language, detected=True, files_scanned=len(js_files))
 
-        if _package_json_has_dependencies(root / "package.json") and not any((root / lf).is_file() for lf in LOCKFILES):
-            result.findings.append(
-                Finding(
-                    rule_id="JS-SUPPLY-001",
-                    severity="MEDIUM",
-                    language=self.language,
-                    path="package.json",
-                    line=1,
-                    message="No dependency lockfile committed alongside package.json.",
-                    remediation="Commit package-lock.json (or pnpm-lock.yaml / yarn.lock) to pin transitive dependencies.",
+        for pkg_path in pkg_manifests:
+            if _package_json_has_dependencies(pkg_path) and not _has_lockfile_in_ancestors(pkg_path.parent, root):
+                rel_pkg = pkg_path.relative_to(root).as_posix()
+                result.findings.append(
+                    Finding(
+                        rule_id="JS-SUPPLY-001",
+                        severity="MEDIUM",
+                        language=self.language,
+                        path=rel_pkg,
+                        line=1,
+                        message=f"No dependency lockfile committed alongside {rel_pkg}.",
+                        remediation="Commit package-lock.json (or pnpm-lock.yaml / yarn.lock) to pin transitive dependencies.",
+                    )
                 )
-            )
 
         skipped_minified = 0
         for path in js_files:
@@ -271,10 +305,13 @@ class JavaScriptAdapter(LanguageAdapter):
         cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
         rand_kws = list(crypto_cfg["random_secret_identifiers"])
         env_secret_kws = list(crypto_cfg["secret_env_identifiers"])
+        untrusted_path_kws = list(crypto_cfg["untrusted_path_identifiers"])
 
         no_comments = strip_c_comments(raw, blank_strings=False, single_quote_strings=True)
         structural = strip_c_comments(raw, blank_strings=True, single_quote_strings=True)
         file_has_jwt_verify = bool(JWT_VERIFY_RE.search(structural))
+        file_uses_child_process = bool(CHILD_PROCESS_IMPORT_RE.search(no_comments))
+        file_has_path_guard = bool(JS_PATH_GUARD_RE.search(structural))
 
         nc_lines = no_comments.splitlines()
         st_lines = structural.splitlines()
@@ -350,6 +387,11 @@ class JavaScriptAdapter(LanguageAdapter):
                     if nc_lhs in NULLISH_TOKENS or nc_rhs in NULLISH_TOKENS:
                         continue
                     cmp_idents = set(IDENT_RE.findall(lhs)) | set(IDENT_RE.findall(rhs))
+                    if any(
+                        any(h in normalize_ident(cid) for h in JS_EXAMPLE_IDENT_HINTS)
+                        for cid in cmp_idents
+                    ):
+                        continue
                     if matches_normalized(cmp_idents, cmp_kws):
                         findings.append(
                             Finding(
@@ -364,8 +406,10 @@ class JavaScriptAdapter(LanguageAdapter):
                         )
                         break
 
-            # 4. Dynamic execution / shell=true (JS-EXEC-001)
-            if ("eval" in st_line or "Function" in st_line or "shell" in st_line) and EXEC_DANGER_RE.search(st_line):
+            # 4. Dynamic execution / shell=true / implicit-shell child_process.exec (JS-EXEC-001)
+            is_danger_exec = ("eval" in st_line or "Function" in st_line or "shell" in st_line) and EXEC_DANGER_RE.search(st_line)
+            is_cp_exec = file_uses_child_process and "exec" in st_line and CHILD_PROCESS_EXEC_RE.search(st_line)
+            if is_danger_exec or is_cp_exec:
                 findings.append(
                     Finding(
                         rule_id="JS-EXEC-001",
@@ -373,8 +417,25 @@ class JavaScriptAdapter(LanguageAdapter):
                         language=self.language,
                         path=rel,
                         line=lineno,
-                        message="Unsafe dynamic code execution (eval / new Function / shell: true) detected.",
-                        remediation="Avoid eval/Function and spawn child processes with argument arrays (shell: false).",
+                        message="Unsafe dynamic code or shell execution (eval / new Function / shell: true / child_process.exec) detected.",
+                        remediation="Avoid eval/Function and spawn child processes with execFile/spawn argument arrays (shell: false).",
+                    )
+                )
+
+            # 4b. DOM XSS sinks: dangerouslySetInnerHTML / non-empty .innerHTML assignment (JS-XSS-001)
+            if (
+                ("dangerouslySetInnerHTML" in st_line and XSS_DANGEROUS_HTML_RE.search(st_line))
+                or ("innerHTML" in nc_line and XSS_INNER_HTML_RE.search(nc_line))
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="JS-XSS-001",
+                        severity="MEDIUM",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="Unsafe HTML injection sink (`dangerouslySetInnerHTML` / `.innerHTML =`) can enable XSS.",
+                        remediation="Prefer safe text rendering (`textContent` / JSX text) or sanitize HTML with DOMPurify before rendering.",
                     )
                 )
 
@@ -448,11 +509,12 @@ class JavaScriptAdapter(LanguageAdapter):
                         )
                     )
 
-            # 9. Hardcoded secret fallback in process.env.KEY || "literal" / ?? "literal" (JS-CRED-001)
+            # 9. Hardcoded secret fallback in process.env.KEY || "literal" / process.env['KEY'] ?? "literal" (JS-CRED-001)
             if "process" in nc_line and "env" in nc_line and ("||" in nc_line or "??" in nc_line):
                 for em in ENV_FALLBACK_RE.finditer(nc_line):
-                    env_name, fallback_val = em.group(1), em.group(3).strip()
-                    if fallback_val and matches_normalized({env_name}, env_secret_kws):
+                    env_name = em.group(1) or em.group(3) or ""
+                    fallback_val = em.group(5).strip()
+                    if env_name and not is_placeholder_secret(fallback_val) and matches_normalized({env_name}, env_secret_kws):
                         findings.append(
                             Finding(
                                 rule_id="JS-CRED-001",
@@ -462,6 +524,27 @@ class JavaScriptAdapter(LanguageAdapter):
                                 line=lineno,
                                 message=f"Hardcoded secret fallback literal for `process.env.{env_name}`.",
                                 remediation="Throw an error when required secret environment variables are unset instead of falling back to a hardcoded string.",
+                            )
+                        )
+                        break
+
+            # 10. Node.js path.join / path.resolve with untrusted path argument without containment guard (JS-PATH-001)
+            if not file_has_path_guard and "path" in st_line and ("join" in st_line or "resolve" in st_line):
+                for pm in JS_PATH_JOIN_RE.finditer(st_line):
+                    parts = [p.strip() for p in pm.group(1).split(",") if p.strip()]
+                    if len(parts) < 2:
+                        continue
+                    tail_idents = set(IDENT_RE.findall(" ".join(parts[1:])))
+                    if tail_idents and matches_normalized(tail_idents, untrusted_path_kws):
+                        findings.append(
+                            Finding(
+                                rule_id="JS-PATH-001",
+                                severity="HIGH",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message="`path.join()`/`path.resolve()` with untrusted path segment allows directory traversal (`..` or leading `/`).",
+                                remediation="Resolve the candidate path and verify `resolved.startsWith(path.resolve(baseDir) + path.sep)` (or strip directory segments with `path.basename`).",
                             )
                         )
                         break
