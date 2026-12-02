@@ -191,6 +191,20 @@ def _compute_line_fn_scopes(st_lines: list[str]) -> list[set[str]]:
     return scopes_per_line
 
 
+def _package_json_has_dependencies(pkg_path: pathlib.Path) -> bool:
+    try:
+        data = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        deps = data.get(field)
+        if isinstance(deps, dict) and len(deps) > 0:
+            return True
+    return False
+
+
 class JavaScriptAdapter(LanguageAdapter):
     language = "javascript"
 
@@ -210,7 +224,7 @@ class JavaScriptAdapter(LanguageAdapter):
         js_files = iter_source_files(root, (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"), ignore_dirs)
         result = AdapterResult(language=self.language, detected=True, files_scanned=len(js_files))
 
-        if not any((root / lf).is_file() for lf in LOCKFILES):
+        if _package_json_has_dependencies(root / "package.json") and not any((root / lf).is_file() for lf in LOCKFILES):
             result.findings.append(
                 Finding(
                     rule_id="JS-SUPPLY-001",

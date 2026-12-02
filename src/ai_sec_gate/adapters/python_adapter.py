@@ -429,6 +429,65 @@ class _SecurityASTVisitor(ast.NodeVisitor):
 
 
 PRECOMMIT_RUFF_RE = re.compile(r"^[ \t]*+-[ \t]*+id:[ \t]*+ruff(?:-check)?\b", re.MULTILINE)
+SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
+
+
+def _base_class_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
+def _is_safe_yaml_loader_s506(
+    file_path: pathlib.Path,
+    line: int,
+    ast_cache: dict[pathlib.Path, ast.Module | None],
+) -> bool:
+    """Return True if a Ruff S506 finding uses BaseLoader/CBaseLoader or a same-file SafeLoader subclass."""
+    if file_path not in ast_cache:
+        try:
+            ast_cache[file_path] = ast.parse(
+                file_path.read_text(encoding="utf-8", errors="ignore"),
+                filename=str(file_path),
+            )
+        except (OSError, SyntaxError):
+            ast_cache[file_path] = None
+    tree = ast_cache[file_path]
+    if tree is None:
+        return False
+
+    safe_loaders = set(SAFE_YAML_LOADERS)
+    classes = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    for _ in range(5):
+        added = False
+        for cls in classes:
+            if cls.name not in safe_loaders and any(_base_class_name(b) in safe_loaders for b in cls.bases):
+                safe_loaders.add(cls.name)
+                added = True
+        if not added:
+            break
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        end_line = node.end_lineno or node.lineno
+        if not (node.lineno <= line <= end_line):
+            continue
+        fn_name = _base_class_name(node.func)
+        if fn_name not in ("load", "load_all"):
+            continue
+        loader_expr: ast.expr | None = None
+        for kw in node.keywords:
+            if kw.arg == "Loader":
+                loader_expr = kw.value
+                break
+        if loader_expr is None and len(node.args) >= 2:
+            loader_expr = node.args[1]
+        if loader_expr is not None and _base_class_name(loader_expr) in safe_loaders:
+            return True
+    return False
 
 
 def _has_s_rule(selected: Any) -> bool:
@@ -540,6 +599,7 @@ class PythonAdapter(LanguageAdapter):
             return
 
         seen_lines = {(f.path, f.line) for f in result.findings}
+        ast_cache: dict[pathlib.Path, ast.Module | None] = {}
         for item in items:
             raw_file = item.get("filename", "")
             try:
@@ -550,6 +610,8 @@ class PythonAdapter(LanguageAdapter):
             if (rel, line) in seen_lines:
                 continue
             code = item.get("code") or "RUFF-S"
+            if code == "S506" and _is_safe_yaml_loader_s506(root / rel, line, ast_cache):
+                continue
             result.findings.append(
                 Finding(
                     rule_id=f"RUFF-{code}",

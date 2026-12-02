@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
 [![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/sec-posture.json)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/ai-sec-gate?color=blue)](https://pypi.org/project/ai-sec-gate/)
+[![PyPI](https://img.shields.io/pypi/v/ai-sec-gate?color=blue&cacheSeconds=300)](https://pypi.org/project/ai-sec-gate/)
 [![Release](https://img.shields.io/github/v/tag/rctruta/ai-sec-gate?label=release&color=blue)](https://github.com/rctruta/ai-sec-gate/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://github.com/rctruta/ai-sec-gate/blob/main/LICENSE)
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
@@ -31,7 +31,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.4.0  # or 40-char commit SHA
+    rev: v0.4.1  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -45,7 +45,7 @@ repos:
 uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 --badge /tmp/sec-posture.json
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.4.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.4.1 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 3. Local CLI & Module Invocation
