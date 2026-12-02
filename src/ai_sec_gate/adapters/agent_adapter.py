@@ -8,7 +8,7 @@ import re
 from typing import Any
 import urllib.parse
 
-from ai_sec_gate.adapters.base import LanguageAdapter
+from ai_sec_gate.adapters.base import LanguageAdapter, iter_repo_files
 from ai_sec_gate.models import AdapterResult, Finding
 
 # Bidirectional control codepoints (Trojan Source CVE-2021-42574).
@@ -144,30 +144,21 @@ class AgentSurfaceAdapter(LanguageAdapter):
         unicode_candidates: list[tuple[pathlib.Path, bool]] = []
         mcp_files: list[pathlib.Path] = []
 
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-            cur = pathlib.Path(dirpath)
-            # Keep .cursor / .vscode / .claude / .github so editor rules & MCP configs are inspected,
-            # while still pruning .git, .venv, node_modules, .gates, etc.
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in ignore_dirs and not (cur / d).is_symlink()
+        for entry in iter_repo_files(root, ignore_dirs):
+            fname = entry.name
+            rel = entry.relative_to(root).as_posix()
+            rel_lower = rel.lower()
+
+            is_instr = (
+                fname.lower() in instr_names
+                or rel_lower in instr_names
+                or rel_lower.startswith((".cursor/rules/", ".windsurf/rules/", ".github/instructions/"))
             )
-            for fname in sorted(filenames):
-                entry = cur / fname
-                if entry.is_symlink():
-                    continue
-                rel = entry.relative_to(root).as_posix()
-                rel_lower = rel.lower()
+            if is_instr or fname.endswith(UNICODE_SCAN_SUFFIXES):
+                unicode_candidates.append((entry, is_instr))
 
-                is_instr = (
-                    fname.lower() in instr_names
-                    or rel_lower in instr_names
-                    or rel_lower.startswith((".cursor/rules/", ".windsurf/rules/", ".github/instructions/"))
-                )
-                if is_instr or fname.endswith(UNICODE_SCAN_SUFFIXES):
-                    unicode_candidates.append((entry, is_instr))
-
-                if fname in mcp_names or rel in (".cursor/mcp.json", ".vscode/mcp.json", ".windsurf/mcp.json"):
-                    mcp_files.append(entry)
+            if fname in mcp_names or rel in (".cursor/mcp.json", ".vscode/mcp.json", ".windsurf/mcp.json"):
+                mcp_files.append(entry)
 
         result = AdapterResult(
             language=self.language,
