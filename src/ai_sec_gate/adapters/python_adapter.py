@@ -17,8 +17,17 @@ from ai_sec_gate.redos import analyze_regex_redos
 
 TOY_CIPHER_FN_HINTS = ("caesar", "cipher", "encrypt", "obfuscate", "rot13")
 RE_CALL_NAMES = frozenset({"compile", "search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer"})
+RE_ANCHORED_CALL_NAMES = frozenset({"match", "fullmatch"})
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 PATH_GUARD_ATTRS = frozenset({"is_relative_to", "commonpath", "basename"})
+TEST_FIXTURE_RUFF_CODES = frozenset({"S105", "S106", "S107", "S108"})
+
+
+def _is_python_test_path(rel: str, name: str) -> bool:
+    parts = rel.split("/")
+    if any(seg in ("test", "tests") or seg.endswith(("_test", "_tests")) for seg in parts[:-1]):
+        return True
+    return name.startswith("test_") or name.endswith("_test.py")
 
 
 def _names_in_node(node: ast.AST) -> set[str]:
@@ -61,10 +70,11 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.fn_has_path_guard: list[bool] = []
         self.assign_targets: list[set[str]] = []
         self.re_module_aliases: set[str] = set()
-        self.re_direct_funcs: set[str] = set()
+        self.re_direct_funcs: dict[str, str] = {}
         self.jwt_decode_funcs: set[str] = set()
         self.torch_load_funcs: set[str] = set()
         self.os_path_join_funcs: set[str] = set()
+        self.safe_const_rel_paths: set[str] = set()
         self.findings: list[Finding] = []
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -77,7 +87,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         if node.module == "re":
             for alias in node.names:
                 if alias.name in RE_CALL_NAMES:
-                    self.re_direct_funcs.add(alias.asname or alias.name)
+                    self.re_direct_funcs[alias.asname or alias.name] = alias.name
         elif node.module in ("jwt", "jose.jwt"):
             for alias in node.names:
                 if alias.name == "decode":
@@ -145,6 +155,16 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         return has_ord and has_mod_or_xor
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        if (
+            not self.fn_scope_names
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and not node.value.value.startswith(("/", "\\"))
+            and ".." not in node.value.value
+        ):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    self.safe_const_rel_paths.add(t.id)
         targets: set[str] = set()
         for t in node.targets:
             targets.update(_names_in_node(t))
@@ -152,14 +172,27 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.assign_targets.pop()
 
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if (
+            not self.fn_scope_names
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and not node.value.value.startswith(("/", "\\"))
+            and ".." not in node.value.value
+        ):
+            self.safe_const_rel_paths.add(node.target.id)
+        self.generic_visit(node)
+
     def visit_Call(self, node: ast.Call) -> None:
         if not self.is_test_file:
             func_name = self._resolve_hash_call(node)
             if func_name:
                 self._check_hash_call(node, func_name)
-            regex_pat = self._resolve_regex_pattern(node)
-            if regex_pat is not None:
-                redos_msg = analyze_regex_redos(regex_pat)
+            regex_call = self._resolve_regex_pattern(node)
+            if regex_call is not None:
+                regex_pat, anchored_start = regex_call
+                redos_msg = analyze_regex_redos(regex_pat, anchored_start=anchored_start)
                 if redos_msg:
                     self.findings.append(
                         Finding(
@@ -314,6 +347,8 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         for a in tail_args:
             if isinstance(a, ast.Constant):
                 continue
+            if isinstance(a, ast.Name) and a.id in self.safe_const_rel_paths:
+                continue
             if isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr == "basename":
                 continue
             arg_idents.update(_names_in_node(a))
@@ -337,7 +372,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 )
             )
 
-    def _resolve_regex_pattern(self, node: ast.Call) -> str | None:
+    def _resolve_regex_pattern(self, node: ast.Call) -> tuple[str, bool] | None:
         if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
             return None
         if (
@@ -346,9 +381,10 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             and node.func.value.id in self.re_module_aliases
             and node.func.attr in RE_CALL_NAMES
         ):
-            return node.args[0].value
+            return node.args[0].value, node.func.attr in RE_ANCHORED_CALL_NAMES
         if isinstance(node.func, ast.Name) and node.func.id in self.re_direct_funcs:
-            return node.args[0].value
+            orig_name = self.re_direct_funcs[node.func.id]
+            return node.args[0].value, orig_name in RE_ANCHORED_CALL_NAMES
         return None
 
     def _resolve_hash_call(self, node: ast.Call) -> str | None:
@@ -553,7 +589,7 @@ class PythonAdapter(LanguageAdapter):
 
         for path in py_files:
             rel = path.relative_to(root).as_posix()
-            is_test = rel.startswith("tests/") or "/tests/" in rel or path.name.startswith("test_")
+            is_test = _is_python_test_path(rel, path.name)
             try:
                 source = path.read_text(encoding="utf-8", errors="ignore")
                 tree = ast.parse(source, filename=rel)
@@ -610,6 +646,8 @@ class PythonAdapter(LanguageAdapter):
             if (rel, line) in seen_lines:
                 continue
             code = item.get("code") or "RUFF-S"
+            if code in TEST_FIXTURE_RUFF_CODES and _is_python_test_path(rel, pathlib.Path(rel).name):
+                continue
             if code == "S506" and _is_safe_yaml_loader_s506(root / rel, line, ast_cache):
                 continue
             result.findings.append(

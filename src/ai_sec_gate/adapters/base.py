@@ -4,6 +4,7 @@ from __future__ import annotations
 import abc
 import os
 import pathlib
+import subprocess
 from typing import Any
 
 from ai_sec_gate.models import AdapterResult
@@ -31,26 +32,80 @@ class LanguageAdapter(abc.ABC):
         """Scan files and (optionally) dependencies/linters for this language."""
 
 
-def iter_source_files(
+def _is_ignored_dir_name(name: str, ignore_dirs: set[str], full_path: pathlib.Path | None = None) -> bool:
+    if name in ignore_dirs:
+        return True
+    if name.startswith((".venv", "venv")) or name == "site-packages":
+        return True
+    if full_path is not None and (full_path / "pyvenv.cfg").is_file():
+        return True
+    return False
+
+
+def _git_visible_files(root: pathlib.Path) -> list[pathlib.Path] | None:
+    """Return tracked + untracked non-gitignored files via `git ls-files`, or None if not a git repo."""
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    out: list[pathlib.Path] = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="ignore")
+        p = root / rel
+        if p.is_file() and not p.is_symlink():
+            out.append(p)
+    return sorted(out)
+
+
+def iter_repo_files(
     root: pathlib.Path,
-    suffixes: tuple[str, ...],
     ignore_dirs: set[str],
 ) -> list[pathlib.Path]:
-    """Walk target repository pruning ignored directories and symlinks top-down."""
-    matched: list[pathlib.Path] = []
+    """Enumerate non-gitignored files in `root`, pruning ignored dirs, virtualenvs, and symlinks."""
+    git_files = _git_visible_files(root)
+    if git_files is not None:
+        matched: list[pathlib.Path] = []
+        for entry in git_files:
+            rel_parts = entry.relative_to(root).parts
+            if any(_is_ignored_dir_name(part, ignore_dirs) for part in rel_parts[:-1]):
+                continue
+            matched.append(entry)
+        return matched
+
+    matched = []
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         cur = pathlib.Path(dirpath)
         dirnames[:] = sorted(
-            d for d in dirnames if d not in ignore_dirs and not (cur / d).is_symlink()
+            d
+            for d in dirnames
+            if not _is_ignored_dir_name(d, ignore_dirs, cur / d) and not (cur / d).is_symlink()
         )
         for fname in sorted(filenames):
-            if not fname.endswith(suffixes):
-                continue
             entry = cur / fname
             if entry.is_symlink():
                 continue
             matched.append(entry)
     return matched
+
+
+def iter_source_files(
+    root: pathlib.Path,
+    suffixes: tuple[str, ...],
+    ignore_dirs: set[str],
+) -> list[pathlib.Path]:
+    """Walk target repository respecting .gitignore and pruning ignored directories/venvs/symlinks."""
+    return [entry for entry in iter_repo_files(root, ignore_dirs) if entry.name.endswith(suffixes)]
 
 
 def normalize_ident(name: str) -> str:

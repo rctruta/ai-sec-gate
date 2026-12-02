@@ -412,7 +412,12 @@ def _seq_has_unanchored_leading_scan(seq: list[_Node]) -> bool:
     return False
 
 
-def _check_sequence_polynomial(seq: list[_Node], *, is_top_level: bool) -> str | None:
+def _check_sequence_polynomial(
+    seq: list[_Node],
+    *,
+    is_top_level: bool,
+    anchored_start: bool = False,
+) -> str | None:
     """Detect O(N^2) overlapping adjacent unbounded quantifiers or unanchored leading scans."""
     # 1. Overlapping adjacent unbounded non-possessive quantifiers (separated only by nullable tokens)
     for i, left in enumerate(seq):
@@ -435,7 +440,7 @@ def _check_sequence_polynomial(seq: list[_Node], *, is_top_level: bool) -> str |
                 break
 
     # 2. Top-level unanchored leading unbounded scan followed by required tail (e.g. `([^=]+?)==`, `([a-z]+)\(`)
-    if is_top_level and len(seq) >= 2:
+    if is_top_level and not anchored_start and len(seq) >= 2:
         has_required_tail = any(not n.is_nullable and n.kind != "anchor" for n in seq[1:])
         if has_required_tail and _seq_has_unanchored_leading_scan(seq):
             return (
@@ -446,7 +451,7 @@ def _check_sequence_polynomial(seq: list[_Node], *, is_top_level: bool) -> str |
     return None
 
 
-def analyze_regex_redos(pattern: str) -> str | None:
+def analyze_regex_redos(pattern: str, *, anchored_start: bool = False) -> str | None:
     """Return a ReDoS vulnerability description if `pattern` exhibits CWE-1333 backtracking, else None."""
     if not pattern or len(pattern) > 8192:
         return None
@@ -461,7 +466,11 @@ def analyze_regex_redos(pattern: str) -> str | None:
             if node.atomic:
                 return None
             for br in node.branches:
-                seq_hit = _check_sequence_polynomial(br, is_top_level=top)
+                seq_hit = _check_sequence_polynomial(
+                    br,
+                    is_top_level=top,
+                    anchored_start=anchored_start if top else False,
+                )
                 if seq_hit:
                     return seq_hit
                 for child in br:

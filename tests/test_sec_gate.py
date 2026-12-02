@@ -457,6 +457,60 @@ def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path)
     assert any("Skipped 1 minified/bundled JS artifact" in n for n in js_res.notes)
 
 
+def test_v042_gitignore_venv_pruning_match_anchoring_const_path_and_test_ruff(tmp_path: pathlib.Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".env\n.claude/worktrees/\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+
+    alg = "m" + "d5"
+    # 1. Gitignored worktree + untracked .venv_qr/ must be pruned cleanly.
+    wt = tmp_path / ".claude" / "worktrees" / "wt1"
+    wt.mkdir(parents=True)
+    (wt / "bad.py").write_text(f"import hashlib\nH = hashlib.{alg}(b'x').hexdigest()\n", encoding="utf-8")
+
+    venv_qr = tmp_path / ".venv_qr" / "lib"
+    venv_qr.mkdir(parents=True)
+    (tmp_path / ".venv_qr" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv_qr / "pkg.py").write_text(f"import hashlib\nH = hashlib.{alg}(b'x').hexdigest()\n", encoding="utf-8")
+
+    # 2. Implicitly anchored re.match / re.fullmatch + module-level safe constant filename must pass cleanly.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "clean_mod.py").write_text(
+        (
+            "import os\n"
+            "import re\n\n"
+            'FAILURE_MARKER_FILENAME = "failure.json"\n\n'
+            "def parse_size(raw: str) -> object:\n"
+            r'    a = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]i?B)\s*", raw)' + "\n"
+            r'    b = re.match(r"\s+\w+:\s*([\d_]+)\s*$", raw)' + "\n"
+            "    return a, b\n\n"
+            "def marker_path(exp_dir: str) -> str:\n"
+            "    return os.path.join(exp_dir, FAILURE_MARKER_FILENAME)\n"
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. `*_tests/` directory fixture tokens & /tmp paths must not trigger RUFF-S105/S106/S108.
+    tests_pkg = tmp_path / "sql_benchmarks_tests"
+    tests_pkg.mkdir()
+    (tests_pkg / "test_fixtures.py").write_text(
+        'def test_mock() -> None:\n    token = "test-token"\n    path = "/tmp/mock.db"\n    assert token and path\n',
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path)
+    assert report.findings == [], f"Unexpected findings: {report.findings}"
+
+    # Still catch real overlapping quantifiers inside re.match()!
+    (src / "bad_match.py").write_text(
+        'import re\ndef f(s: str) -> object:\n    return re.match(r"\\s*-?\\s*uses:", s)\n',
+        encoding="utf-8",
+    )
+    report2 = evaluate_repository(tmp_path, no_external_sast=True)
+    assert any(f.rule_id == "PY-DOS-001" for f in report2.findings)
+
+
 def test_js_supply_001_skips_zero_dep_package_json_and_ci_sha_lists_all_workflows(tmp_path: pathlib.Path) -> None:
     (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
     # Zero-dependency package.json (e.g. vanilla JS scripts only) must NOT trigger JS-SUPPLY-001.

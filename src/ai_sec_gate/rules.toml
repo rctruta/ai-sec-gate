@@ -144,6 +144,8 @@ ignore_dirs = [
     ".git",
     ".venv",
     "venv",
+    "site-packages",
+    "worktrees",
     "node_modules",
     "target",
     "dist",
