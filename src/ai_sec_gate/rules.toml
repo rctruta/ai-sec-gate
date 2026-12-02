@@ -80,6 +80,27 @@ untrusted_path_identifiers = [
     "attachment",
 ]
 
+# Environment variable name substrings that must never carry a non-empty hardcoded literal fallback.
+secret_env_identifiers = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "private_key",
+    "auth_key",
+    "client_secret",
+    "access_key",
+]
+
+# Auth constructors whose 2nd positional argument is a secret (missed by keyword-only S106 checks).
+credential_constructors = [
+    "Credentials",
+    "BasicAuth",
+    "HTTPBasicAuth",
+    "HTTPDigestAuth",
+]
+
 [agent_surface]
 # AI coding agent instruction files targeted by "Rules File Backdoor" invisible Unicode attacks.
 instruction_files = [

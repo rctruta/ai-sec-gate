@@ -407,8 +407,22 @@ def test_pip_audit_filters_local_file_urls_and_uses_real_temp_file(tmp_path: pat
         captured_reqs.append(req_file.read_text(encoding="utf-8"))
         return subprocess.CompletedProcess(
             cmd,
-            0,
-            stdout=json.dumps({"dependencies": [{"name": "pytest", "version": "9.2.0", "vulns": []}], "fixes": []}),
+            1,
+            stdout=json.dumps(
+                {
+                    "dependencies": [
+                        {
+                            "name": "paramiko",
+                            "version": "3.5.1",
+                            "vulns": [
+                                {"id": "PYSEC-2026-2858", "fix_versions": []},
+                                {"id": "PYSEC-2026-2858", "fix_versions": ["5.0.0"]},
+                            ],
+                        }
+                    ],
+                    "fixes": [],
+                }
+            ),
             stderr="",
         )
 
@@ -416,8 +430,10 @@ def test_pip_audit_filters_local_file_urls_and_uses_real_temp_file(tmp_path: pat
     monkeypatch.setattr("ai_sec_gate.adapters.python_adapter.subprocess.run", fake_run)
 
     report = evaluate_repository(tmp_path, with_deps_audit=True, no_external_sast=True)
-    assert report.findings == []
     assert captured_reqs == ["pytest==9.2.0\npackaging==26.4\n"]
+    assert len(report.findings) == 1
+    assert report.findings[0].rule_id == "PY-DEP-PYSEC-2026-2858"
+    assert "5.0.0" in report.findings[0].remediation
 
 
 def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path) -> None:
@@ -455,6 +471,52 @@ def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path)
     assert "RS-AUTH-004" in rule_ids
     js_res = next(a for a in report.adapters if a.language == "javascript")
     assert any("Skipped 1 minified/bundled JS artifact" in n for n in js_res.notes)
+
+
+def test_catches_env_secret_fallbacks_and_positional_credentials(tmp_path: pathlib.Path) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir()
+
+    (src / "creds.py").write_text(
+        (
+            "import os\n\n"
+            'PW1 = os.getenv("ACTIAN_PASSWORD", "default-secret")\n'
+            'PW2 = os.environ.get("API_TOKEN") or "dev-token"\n'
+            'CREDS = Credentials("admin", "hardcoded-pass")\n'
+        ),
+        encoding="utf-8",
+    )
+    (src / "creds.ts").write_text(
+        'export const token = process.env.AUTH_TOKEN ?? "local-dev-secret";\n',
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    py_creds = [f for f in report.findings if f.rule_id == "PY-CRED-001"]
+    js_creds = [f for f in report.findings if f.rule_id == "JS-CRED-001"]
+    assert len(py_creds) == 3
+    assert len(js_creds) == 1
+
+    # Empty defaults, non-secret env vars, and variable-backed credentials must pass cleanly.
+    (src / "creds.py").write_text(
+        (
+            "import os\n\n"
+            'HOST = os.getenv("DB_HOST", "127.0.0.1")\n'
+            'PW_OPT = os.getenv("ACTIAN_PASSWORD", "")\n'
+            'PW_REQ = os.environ["ACTIAN_PASSWORD"]\n'
+            'CREDS = Credentials("admin", PW_REQ)\n'
+        ),
+        encoding="utf-8",
+    )
+    (src / "creds.ts").write_text(
+        'export const port = process.env.PORT ?? "3000";\nexport const tok = process.env.AUTH_TOKEN ?? "";\n',
+        encoding="utf-8",
+    )
+    clean_report = evaluate_repository(tmp_path, no_external_sast=True)
+    assert clean_report.findings == []
 
 
 def test_v042_gitignore_venv_pruning_match_anchoring_const_path_and_test_ruff(tmp_path: pathlib.Path) -> None:
@@ -858,3 +920,95 @@ def test_dogfood_active_prover_achieves_level4() -> None:
     assert report.probes, "Expected active probes to run"
     assert all(p.blocked for p in report.probes), f"Unblocked probe: {report.probes}"
     assert report.level == MaturityLevel.LEVEL_4_VERIFIED
+
+
+def test_datafusion_rust_calibrations_and_posture_env_severity(tmp_path: pathlib.Path) -> None:
+    # 1. Rust adapter calibrations (RS-UNSAFE-001 + RS-AUTH-004)
+    rs_repo = tmp_path / "rs_crate"
+    rs_repo.mkdir()
+    (rs_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (rs_repo / "Cargo.toml").write_text('[package]\nname = "df"\nversion = "0.1.0"\n', encoding="utf-8")
+    (rs_repo / "src").mkdir()
+    (rs_repo / "src" / "lib.rs").write_text(
+        """
+// Safe SQL signature / enum comparisons (must NOT trigger RS-AUTH-004)
+pub fn check_sql(signature: &Sig, self_sig: &Sig) -> bool {
+    let a = signature.volatility == Volatility::Immutable;
+    let b = self_sig.type_signature != TypeSignature::UserDefined;
+    a && b
+}
+
+// Genuine timing-unsafe secret comparison (MUST trigger RS-AUTH-004)
+pub fn verify_tok(auth_token: &[u8], given: &[u8]) -> bool {
+    auth_token == given
+}
+
+// `unsafe fn` declaration (contract on caller, NOT a block/impl -> must NOT trigger RS-UNSAFE-001)
+pub unsafe fn raw_ptr_deref(p: *const u8) -> u8 {
+    // SAFETY: Caller upholds non-null aligned pointer invariant.
+    unsafe { *p }
+}
+
+// Grouped adjacent `unsafe impl` sharing one SAFETY comment (must NOT trigger RS-UNSAFE-001)
+// SAFETY: Wrapper holds only thread-safe immutable handles.
+unsafe impl Send for Wrapper {}
+unsafe impl Sync for Wrapper {}
+
+// Grouped consecutive single-line `unsafe { ... }` blocks sharing one SAFETY comment
+pub fn grouped_blocks(a: *const u8, b: *const u8) -> (u8, u8) {
+    // SAFETY: Both pointers are validated non-null above.
+    let x = unsafe { *a };
+    let y = unsafe { *b };
+    (x, y)
+}
+
+// Genuine undocumented `unsafe` block and `unsafe impl` (MUST trigger RS-UNSAFE-001)
+pub fn bad_block(p: *const u8) -> u8 {
+    unsafe { *p }
+}
+unsafe impl Send for BadWrapper {}
+""",
+        encoding="utf-8",
+    )
+    # Non-production paths (benchmarks, examples, sqllogictest) must NOT trigger RS-UNSAFE-001
+    for non_prod_rel in (
+        "benchmarks/src/bench.rs",
+        "datafusion-examples/examples/demo.rs",
+        "datafusion/sqllogictest/src/runner.rs",
+    ):
+        p = rs_repo / non_prod_rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("pub fn helper(ptr: *const u8) -> u8 { unsafe { *ptr } }\n", encoding="utf-8")
+
+    rs_report = evaluate_repository(rs_repo, no_external_sast=True)
+    rs_auth = [f for f in rs_report.findings if f.rule_id == "RS-AUTH-004"]
+    rs_unsafe = [f for f in rs_report.findings if f.rule_id == "RS-UNSAFE-001"]
+    assert len(rs_auth) == 1, f"Expected 1 RS-AUTH-004, got: {rs_auth}"
+    assert rs_auth[0].line == 11
+    assert len(rs_unsafe) == 2, f"Expected 2 RS-UNSAFE-001 (bad_block + BadWrapper), got: {rs_unsafe}"
+    assert all(f.path == "src/lib.rs" for f in rs_unsafe)
+
+    # 2. POSTURE-ENV severity split: missing .gitignore entry caps at LEVEL_2_NAIVE,
+    #    whereas tracked .env still hard-caps at LEVEL_1_BROKEN.
+    env_unignored = tmp_path / "env_unignored"
+    env_unignored.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=env_unignored, check=True)
+    (env_unignored / "Cargo.toml").write_text('[package]\nname = "c"\nversion = "0.1.0"\n', encoding="utf-8")
+    (env_unignored / ".gitignore").write_text("target/\n", encoding="utf-8")
+    (env_unignored / "src").mkdir()
+    (env_unignored / "src" / "lib.rs").write_text("pub fn ok() -> u8 { 1 }\n", encoding="utf-8")
+
+    rep_unignored = evaluate_repository(env_unignored, no_external_sast=True)
+    env_check = next(c for c in rep_unignored.posture if c.check_id == "POSTURE-ENV")
+    assert not env_check.passed
+    assert env_check.required_for_level == 3
+    assert rep_unignored.level == MaturityLevel.LEVEL_2_NAIVE
+
+    # Now track a .env file in git -> hard-caps at LEVEL_1_BROKEN
+    (env_unignored / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".env"], cwd=env_unignored, check=True)
+    rep_tracked = evaluate_repository(env_unignored, no_external_sast=True)
+    env_check_tracked = next(c for c in rep_tracked.posture if c.check_id == "POSTURE-ENV")
+    assert not env_check_tracked.passed
+    assert env_check_tracked.required_for_level == 1
+    assert rep_tracked.level == MaturityLevel.LEVEL_1_BROKEN

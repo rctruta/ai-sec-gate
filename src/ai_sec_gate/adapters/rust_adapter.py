@@ -19,7 +19,9 @@ from ai_sec_gate.models import AdapterResult, Finding
 from ai_sec_gate.redos import analyze_regex_redos
 
 UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b)")
+UNSAFE_BLOCK_OR_IMPL_RE = re.compile(r"\bunsafe\s*(?:\{|impl\b)")
 SAFETY_COMMENT_RE = re.compile(r"(?://|/\*|\*)\s*(?:SAFETY|#\s*Safety)\s*:?", re.IGNORECASE)
+NON_SECRET_RS_SIGNATURE_FIELDS = frozenset({"type_signature", "volatility"})
 RS_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 RS_FN_RE = re.compile(r"\bfn\s++([A-Za-z_][A-Za-z0-9_]*+)\s*+(?:<[^>]{0,200}+>)?\s*+\(([^()]{0,300}+)\)")
 RS_BROKEN_HASH_RE = re.compile(
@@ -30,8 +32,8 @@ RS_FAST_HASH_RE = re.compile(
     r"\b(Sha224|Sha256|Sha384|Sha512|Sha3_256|Sha3_512|Blake2b|Blake2s|blake3)\s*::\s*(?:new|digest|hash)\b"
 )
 RS_EQ_OP_RE = re.compile(r"(?<![=!<>])(?:==|!=)(?!=)")
-RS_SPLIT_LEFT_RE = re.compile(r"[;,({?&|:\n]")
-RS_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
+RS_SPLIT_LEFT_RE = re.compile(r"[;,({?&|\n]|(?<!:):(?!:)")
+RS_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|\n]|(?<!:):(?!:)")
 RS_REGEX_NEW_RE = re.compile(
     r"\bRegex\s*+::\s*+new\s*+\(\s*+(?:r#*\"([^\n\"]{1,500}+)\"#*|\"((?:\\.|[^\"\\\n]){1,500}+)\")"
 )
@@ -89,13 +91,24 @@ def _discover_cargo_manifests(root: pathlib.Path) -> list[pathlib.Path]:
     return manifests
 
 
+def _is_rust_non_prod_path(rel: str) -> bool:
+    parts = rel.split("/")
+    for seg in parts[:-1]:
+        low = seg.lower()
+        if low in ("tests", "test", "benches", "benchmarks", "examples", "fuzz"):
+            return True
+        if low.endswith(("-examples", "_examples", "_tests", "_test")) or "sqllogictest" in low:
+            return True
+    return False
+
+
 def _has_safety_comment(raw_lines: list[str], line_idx: int) -> bool:
-    """Return True if the unsafe line or immediately preceding comment/attr block documents SAFETY."""
+    """Return True if the unsafe site or its immediately preceding comment/grouped unsafe block documents SAFETY."""
     if SAFETY_COMMENT_RE.search(raw_lines[line_idx]):
         return True
     j = line_idx - 1
     steps = 0
-    while j >= 0 and steps < 10:
+    while j >= 0 and steps < 15:
         stripped = raw_lines[j].strip()
         if not stripped:
             j -= 1
@@ -104,6 +117,11 @@ def _has_safety_comment(raw_lines: list[str], line_idx: int) -> bool:
         if SAFETY_COMMENT_RE.search(stripped):
             return True
         if stripped.startswith(("//", "/*", "*", "#[")):
+            j -= 1
+            steps += 1
+            continue
+        # Allow grouped adjacent `unsafe impl` or sibling single-line `unsafe { ... }` statements sharing one SAFETY comment.
+        if UNSAFE_BLOCK_OR_IMPL_RE.search(stripped):
             j -= 1
             steps += 1
             continue
@@ -179,7 +197,7 @@ class RustAdapter(LanguageAdapter):
         unsafe_sites = 0
         for path in rs_files:
             rel = path.relative_to(root).as_posix()
-            is_test = rel.startswith("tests/") or "/tests/" in rel or rel.startswith("benches/")
+            is_test = _is_rust_non_prod_path(rel)
             try:
                 raw = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
@@ -303,8 +321,8 @@ class RustAdapter(LanguageAdapter):
                         )
                         break
 
-            # 1. Undocumented unsafe blocks / fns / impls (RS-UNSAFE-001)
-            if UNSAFE_ITEM_RE.search(st_line) and not _has_safety_comment(raw_lines, idx):
+            # 1. Undocumented unsafe blocks / impls (RS-UNSAFE-001; matches clippy::undocumented_unsafe_blocks)
+            if UNSAFE_BLOCK_OR_IMPL_RE.search(st_line) and not _has_safety_comment(raw_lines, idx):
                 findings.append(
                     Finding(
                         rule_id="RS-UNSAFE-001",
@@ -312,7 +330,7 @@ class RustAdapter(LanguageAdapter):
                         language=self.language,
                         path=rel,
                         line=lineno,
-                        message="Undocumented `unsafe` block/fn/impl missing a preceding `// SAFETY:` invariant comment.",
+                        message="Undocumented `unsafe` block/impl missing a preceding `// SAFETY:` invariant comment.",
                         remediation="Document why every precondition holds in a `// SAFETY: ...` comment (see clippy::undocumented_unsafe_blocks).",
                     )
                 )
@@ -357,9 +375,13 @@ class RustAdapter(LanguageAdapter):
                     rhs = RS_SPLIT_RIGHT_RE.split(st_line[cm.end() : cm.end() + 120])[0].strip()
                     if not lhs or not rhs or rhs in ("None", "0", '""', 'b""') or lhs in ("None", "0"):
                         continue
+                    if "::" in lhs or "::" in rhs:
+                        continue
                     if ".len(" in lhs or ".len(" in rhs or ".is_empty(" in lhs or ".is_empty(" in rhs:
                         continue
-                    cmp_idents = set(RS_IDENT_RE.findall(lhs)) | set(RS_IDENT_RE.findall(rhs))
+                    if "signature." in lhs or "signature." in rhs:
+                        continue
+                    cmp_idents = (set(RS_IDENT_RE.findall(lhs)) | set(RS_IDENT_RE.findall(rhs))) - NON_SECRET_RS_SIGNATURE_FIELDS
                     if matches_normalized(cmp_idents, cmp_kws):
                         findings.append(
                             Finding(

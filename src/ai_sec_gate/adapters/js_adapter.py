@@ -41,6 +41,9 @@ JWT_VERIFY_RE = re.compile(r"\b(?:jwt\s*+\.\s*+verify|jwtVerify)\b")
 JWT_ALG_NONE_RE = re.compile(r"\balgorithms\s*+:\s*+\[[^\]]{0,120}?['\"`][Nn][Oo][Nn][Ee]['\"`]")
 CORS_CRED_RE = re.compile(r"\bcredentials\s*+:\s*+true\b")
 CORS_WILDCARD_RE = re.compile(r"\borigin\s*+:\s*+(?:true\b|['\"`]\*['\"`])")
+ENV_FALLBACK_RE = re.compile(
+    r"\bprocess\s*+\.\s*+env\s*+\.\s*+([A-Za-z_][A-Za-z0-9_]*+)\s*+(?:\|\||\?\?)\s*+(['\"`])([^'\"`\n]{1,200}+)\2"
+)
 REGEXP_CTOR_RE = re.compile(r"\bRegExp\s*+\(\s*+(['\"`])((?:\\.|(?!\1)[^\\\n]){1,500}+)\1")
 REGEX_PRECEDERS = frozenset("=(,[!:&|?{;~+-")
 
@@ -267,6 +270,7 @@ class JavaScriptAdapter(LanguageAdapter):
         pw_kws = list(crypto_cfg["password_identifiers"])
         cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
         rand_kws = list(crypto_cfg["random_secret_identifiers"])
+        env_secret_kws = list(crypto_cfg["secret_env_identifiers"])
 
         no_comments = strip_c_comments(raw, blank_strings=False, single_quote_strings=True)
         structural = strip_c_comments(raw, blank_strings=True, single_quote_strings=True)
@@ -443,6 +447,24 @@ class JavaScriptAdapter(LanguageAdapter):
                             remediation="Restrict `origin` to an explicit allowlist of trusted origins when `credentials: true` is enabled.",
                         )
                     )
+
+            # 9. Hardcoded secret fallback in process.env.KEY || "literal" / ?? "literal" (JS-CRED-001)
+            if "process" in nc_line and "env" in nc_line and ("||" in nc_line or "??" in nc_line):
+                for em in ENV_FALLBACK_RE.finditer(nc_line):
+                    env_name, fallback_val = em.group(1), em.group(3).strip()
+                    if fallback_val and matches_normalized({env_name}, env_secret_kws):
+                        findings.append(
+                            Finding(
+                                rule_id="JS-CRED-001",
+                                severity="HIGH",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message=f"Hardcoded secret fallback literal for `process.env.{env_name}`.",
+                                remediation="Throw an error when required secret environment variables are unset instead of falling back to a hardcoded string.",
+                            )
+                        )
+                        break
 
         return findings
 

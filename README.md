@@ -31,7 +31,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.4.2  # or 40-char commit SHA
+    rev: v0.5.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -45,7 +45,7 @@ repos:
 uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 --badge /tmp/sec-posture.json
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.4.2 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.5.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 3. Local CLI & Module Invocation
@@ -115,17 +115,17 @@ Declarative defaults live in `src/ai_sec_gate/rules.toml` and can be overridden 
 | `PY-CRYPTO-001` | Python | Broken hash (`md4`, `md5`, `sha1`) used without `usedforsecurity=False`. |
 | `PY-CRYPTO-002` | Python | Fast hash (`sha256`, `sha512`, `blake2b`, etc.) applied to password material instead of `scrypt` / `bcrypt` / `argon2`. |
 | `PY-CRYPTO-003` | Python | Toy character-shift / XOR cipher (`caesar`, `rot13`, modular `ord()`) on secret or cipher functions. |
-| `PY-AUTH-004` / `PY-AUTH-005` | Python | Timing-unsafe `==` on digests/tokens and disabled JWT signature verification (`verify_signature=False` / `algorithms=['none']`). |
+| `PY-AUTH-004` / `PY-AUTH-005` / `PY-CRED-001` | Python | Timing-unsafe `==` on digests/tokens, disabled JWT signature verification (`verify_signature=False` / `algorithms=['none']`), hardcoded secret fallbacks in `os.getenv`/`os.environ.get`, and positional literal credentials. |
 | `PY-NET-001` / `PY-PATH-001` | Python | Credentialed wildcard CORS (`allow_origins=['*']` + `allow_credentials=True`) and unguarded `os.path.join()` on untrusted path inputs. |
 | `PY-AI-001` / `PY-AI-002` | Python | Unpinned HuggingFace `trust_remote_code=True` (missing 40-char `revision` SHA) and `torch.load()` without `weights_only=True`. |
 | `PY-DOS-001` | Python | Catastrophic ReDoS regex backtracking (`CWE-1333`: nested or overlapping unbounded quantifiers in `re.*`). |
 | `RUFF-S*` / `PY-DEP-*` | Python | Delegates general SAST to `ruff check --select S` (skipped automatically when `ruff-check` + `S` is already in `pre-commit`) and `pip-audit` (`--with-deps-audit`). |
 | `JS-SUPPLY-001` / `JS-DEP-*` | JS / TS | Verifies lockfile presence (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`) and runs `npm` / `pnpm` / `yarn` audit. |
 | `JS-CRYPTO-001` / `JS-CRYPTO-002` | JS / TS | Catches broken hashes (`md5`/`sha1`) and fast hashes (`createHash('sha256')` / `subtle.digest`) applied to passwords. |
-| `JS-RAND-001` / `JS-AUTH-004` / `JS-AUTH-005` | JS / TS | Flags `Math.random()` on tokens/nonces, timing-unsafe `===` on digests, and unverified `jwt.decode()` / `algorithms: ['none']`. |
+| `JS-RAND-001` / `JS-AUTH-004` / `JS-AUTH-005` / `JS-CRED-001` | JS / TS | Flags `Math.random()` on tokens/nonces, timing-unsafe `===` on digests, unverified `jwt.decode()` / `algorithms: ['none']`, and hardcoded secret fallbacks on `process.env.*`. |
 | `JS-EXEC-001` / `JS-TLS-001` / `JS-NET-001` / `JS-DOS-001` | JS / TS | Flags `eval()`, `new Function()`, `shell: true`, `rejectUnauthorized: false`, credentialed wildcard/`origin: true` CORS, and ReDoS (`CWE-1333`). |
 | `RS-SUPPLY-001` / `RS-DEP-*` | Rust | Checks workspace `Cargo.toml` manifests for `*` versions or unpinned `git` deps (missing `rev`) and integrates `cargo audit`. |
-| `RS-UNSAFE-001` / `RS-CLIPPY-*` | Rust | Requires preceding `// SAFETY:` comments on production `unsafe` blocks/fns/impls and integrates `cargo clippy` (`--with-clippy`). |
+| `RS-UNSAFE-001` / `RS-CLIPPY-*` | Rust | Requires preceding `// SAFETY:` comments on production `unsafe` blocks and `unsafe impl`s and integrates `cargo clippy` (`--with-clippy`). |
 | `RS-CRYPTO-001` / `RS-CRYPTO-002` / `RS-AUTH-004` / `RS-DOS-001` | Rust | Catches MD5/SHA-1 calls, fast SHA-2/BLAKE hashes on passwords, non-constant-time `==`, and ReDoS in backtracking `fancy_regex`/`pcre2` crates (exempting linear-time `regex::Regex`). |
 
 ## Repository Scaffolding
