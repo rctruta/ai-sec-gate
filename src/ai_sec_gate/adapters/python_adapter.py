@@ -11,7 +11,7 @@ import tempfile
 import tomllib
 from typing import Any
 
-from ai_sec_gate.adapters.base import LanguageAdapter, iter_source_files
+from ai_sec_gate.adapters.base import LanguageAdapter, has_repo_files, iter_source_files
 from ai_sec_gate.models import AdapterResult, Finding
 from ai_sec_gate.redos import analyze_regex_redos
 
@@ -671,9 +671,11 @@ class PythonAdapter(LanguageAdapter):
     language = "python"
 
     def detect(self, root: pathlib.Path) -> bool:
-        if (root / "pyproject.toml").is_file() or (root / "setup.py").is_file():
-            return True
-        return any(root.glob("*.py")) or any((root / "src").glob("**/*.py"))
+        return has_repo_files(
+            root,
+            filenames=("pyproject.toml", "setup.py"),
+            suffixes=(".py",),
+        )
 
     def scan(
         self,
@@ -702,9 +704,7 @@ class PythonAdapter(LanguageAdapter):
 
         if no_external_sast:
             result.notes.append("External ruff S-scan skipped (--no-external-sast).")
-        elif _ruff_s_wired_in_precommit(root):
-            result.notes.append("External ruff S-scan skipped (already enforced via ruff-check + 'S' in pre-commit).")
-        elif py_files:
+        elif not _ruff_s_wired_in_precommit(root) and py_files:
             self._run_ruff_bandit(root, py_files, result)
 
         if with_deps_audit:

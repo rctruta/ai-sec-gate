@@ -10,7 +10,8 @@ from typing import Any
 
 from ai_sec_gate.adapters.base import (
     LanguageAdapter,
-    iter_source_files,
+    has_repo_files,
+    iter_repo_files,
     matches_normalized,
     normalize_ident,
     strip_c_comments,
@@ -208,11 +209,27 @@ def _package_json_has_dependencies(pkg_path: pathlib.Path) -> bool:
     return False
 
 
+def _has_lockfile_in_ancestors(pkg_dir: pathlib.Path, root: pathlib.Path) -> bool:
+    """Return True if any supported JS lockfile exists in `pkg_dir` or an ancestor up to `root`."""
+    resolved_root = root.resolve()
+    cur = pkg_dir.resolve()
+    while True:
+        if any((cur / lf).is_file() for lf in LOCKFILES):
+            return True
+        if cur == resolved_root or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
 class JavaScriptAdapter(LanguageAdapter):
     language = "javascript"
 
     def detect(self, root: pathlib.Path) -> bool:
-        return (root / "package.json").is_file()
+        return has_repo_files(
+            root,
+            filenames=("package.json",),
+            suffixes=(".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"),
+        )
 
     def scan(
         self,
@@ -224,21 +241,26 @@ class JavaScriptAdapter(LanguageAdapter):
         no_external_sast: bool = False,
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
-        js_files = iter_source_files(root, (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"), ignore_dirs)
+        repo_files = iter_repo_files(root, ignore_dirs)
+        js_suffixes = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
+        js_files = [p for p in repo_files if p.name.endswith(js_suffixes)]
+        pkg_manifests = [p for p in repo_files if p.name == "package.json"]
         result = AdapterResult(language=self.language, detected=True, files_scanned=len(js_files))
 
-        if _package_json_has_dependencies(root / "package.json") and not any((root / lf).is_file() for lf in LOCKFILES):
-            result.findings.append(
-                Finding(
-                    rule_id="JS-SUPPLY-001",
-                    severity="MEDIUM",
-                    language=self.language,
-                    path="package.json",
-                    line=1,
-                    message="No dependency lockfile committed alongside package.json.",
-                    remediation="Commit package-lock.json (or pnpm-lock.yaml / yarn.lock) to pin transitive dependencies.",
+        for pkg_path in pkg_manifests:
+            if _package_json_has_dependencies(pkg_path) and not _has_lockfile_in_ancestors(pkg_path.parent, root):
+                rel_pkg = pkg_path.relative_to(root).as_posix()
+                result.findings.append(
+                    Finding(
+                        rule_id="JS-SUPPLY-001",
+                        severity="MEDIUM",
+                        language=self.language,
+                        path=rel_pkg,
+                        line=1,
+                        message=f"No dependency lockfile committed alongside {rel_pkg}.",
+                        remediation="Commit package-lock.json (or pnpm-lock.yaml / yarn.lock) to pin transitive dependencies.",
+                    )
                 )
-            )
 
         skipped_minified = 0
         for path in js_files:

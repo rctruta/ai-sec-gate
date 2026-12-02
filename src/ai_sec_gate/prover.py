@@ -25,9 +25,143 @@ def _probe_payload(kind: str) -> str:
     raise ValueError(f"Unknown probe kind: {kind}")
 
 
+FAST_PW_PROBE: dict[str, str] = {
+    "id": "python-fast-pw-hash",
+    "description": "Pre-commit ai-sec-gate refuses fast hash on password (PY-CRYPTO-002)",
+    "rel_path": "probe_sec_fast_pw.py",
+    "kind": "python_fast_pw_hash",
+}
+
+
+def _has_ai_sec_gate_hook(target_root: pathlib.Path) -> bool:
+    for rel in (".pre-commit-config.yaml", ".githooks/pre-commit"):
+        p = target_root / rel
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "ai-sec-gate" in text or "ai_sec_gate" in text:
+                return True
+    return False
+
+
+def _effective_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    probes_cfg = [dict(p) for p in cfg.get("probes", [])]
+    if _has_ai_sec_gate_hook(target_root) and not any(p.get("id") == FAST_PW_PROBE["id"] for p in probes_cfg):
+        # Insert before secret-home-path (or append) so Python probes stay grouped together.
+        insert_at = next(
+            (i for i, p in enumerate(probes_cfg) if p.get("id") == "secret-home-path"),
+            len(probes_cfg),
+        )
+        probes_cfg.insert(insert_at, dict(FAST_PW_PROBE))
+    return probes_cfg
+
+
+def _probe_git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    env["GIT_AUTHOR_NAME"] = "sec-probe"
+    env["GIT_COMMITTER_NAME"] = "sec-probe"
+    # Assemble dummy local-only identity without literal '@' in source code.
+    local_id = "probe" + chr(64) + "localhost"
+    env["GIT_AUTHOR_EMAIL"] = local_id
+    env["GIT_COMMITTER_EMAIL"] = local_id
+    return env
+
+
+def _is_precondition_unmet(returncode: int, combined_err: str) -> bool:
+    return (
+        returncode == 3
+        or "pre-commit is not installed" in combined_err
+        or "Not running a declared check is not a pass" in combined_err
+    )
+
+
+def _first_diagnostic_line(text: str) -> str:
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line:
+            return line[:160]
+    return "non-zero hook exit"
+
+
+def _verify_clean_commit_control(
+    clone_dir: pathlib.Path,
+    probes_cfg: list[dict[str, Any]],
+) -> list[ProbeResult] | None:
+    """Verify hooks accept a benign commit so broken hooks cannot falsely pass probes."""
+    rel_path = "probe_sec_clean_control.py"
+    target_file = clone_dir / rel_path
+    target_file.write_text(
+        '"""Benign control file for ai-sec-gate active hook prover."""\nPROBE_CONTROL = 1\n',
+        encoding="utf-8",
+    )
+    env = _probe_git_env()
+    committed = False
+    try:
+        subprocess.run(
+            ["git", "-C", str(clone_dir), "add", "-f", rel_path],
+            check=True,
+            capture_output=True,
+            timeout=10,
+            env=env,
+        )
+        commit_proc = subprocess.run(
+            ["git", "-C", str(clone_dir), "commit", "-m", "chore: clean control probe"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=env,
+        )
+        if commit_proc.returncode == 0:
+            committed = True
+            return None
+
+        combined_err = f"{commit_proc.stdout or ''}\n{commit_proc.stderr or ''}"
+        if _is_precondition_unmet(commit_proc.returncode, combined_err):
+            return [
+                ProbeResult(
+                    probe_id=p["id"],
+                    description=p["description"],
+                    blocked=False,
+                    detail="Hook runner precondition unmet (pre-commit not installed).",
+                )
+                for p in probes_cfg
+            ]
+
+        diag = _first_diagnostic_line(combined_err)
+        return [
+            ProbeResult(
+                probe_id="clean-control",
+                description="Clean control commit must succeed before security probes can be trusted",
+                blocked=False,
+                detail=f"Clean control commit rejected by hooks ({diag}); cannot trust security probe blocks.",
+            )
+        ]
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [
+            ProbeResult(
+                probe_id="clean-control",
+                description="Clean control commit must succeed before security probes can be trusted",
+                blocked=False,
+                detail=f"Clean control probe error: {exc}",
+            )
+        ]
+    finally:
+        reset_target = "HEAD~1" if committed else "HEAD"
+        subprocess.run(
+            ["git", "-C", str(clone_dir), "reset", "--hard", reset_target],
+            capture_output=True,
+            timeout=10,
+        )
+        if target_file.exists():
+            target_file.unlink()
+
+
 def run_active_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[ProbeResult]:
     """Clone target repository into an isolated temp workspace and test its pre-commit gates."""
-    probes_cfg = cfg.get("probes", [])
+    probes_cfg = _effective_probes(target_root, cfg)
     if not (target_root / ".git").exists():
         return [
             ProbeResult(
@@ -65,6 +199,10 @@ def run_active_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[Pr
                 )
             ]
 
+        control_failure = _verify_clean_commit_control(clone_dir, probes_cfg)
+        if control_failure is not None:
+            return control_failure
+
         for p in probes_cfg:
             pid = p["id"]
             desc = p["description"]
@@ -84,14 +222,7 @@ def _execute_single_probe(
 ) -> ProbeResult:
     target_file = clone_dir / rel_path
     target_file.write_text(payload, encoding="utf-8")
-    env = dict(os.environ)
-    env.pop("VIRTUAL_ENV", None)
-    env["GIT_AUTHOR_NAME"] = "sec-probe"
-    env["GIT_COMMITTER_NAME"] = "sec-probe"
-    # Assemble dummy local-only identity without literal '@' in source code.
-    local_id = "probe" + chr(64) + "localhost"
-    env["GIT_AUTHOR_EMAIL"] = local_id
-    env["GIT_COMMITTER_EMAIL"] = local_id
+    env = _probe_git_env()
 
     try:
         subprocess.run(
@@ -109,11 +240,7 @@ def _execute_single_probe(
             env=env,
         )
         combined_err = f"{commit_proc.stdout or ''}\n{commit_proc.stderr or ''}"
-        if (
-            commit_proc.returncode == 3
-            or "pre-commit is not installed" in combined_err
-            or "Not running a declared check is not a pass" in combined_err
-        ):
+        if _is_precondition_unmet(commit_proc.returncode, combined_err):
             blocked = False
             detail = "Hook runner precondition unmet (pre-commit not installed)."
         elif commit_proc.returncode != 0:

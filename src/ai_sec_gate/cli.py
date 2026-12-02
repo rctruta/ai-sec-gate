@@ -11,16 +11,42 @@ from ai_sec_gate.models import MaturityLevel, SecurityReport
 from ai_sec_gate.runner import evaluate_repository
 
 
+def _find_ancestor_git_root(target: pathlib.Path) -> pathlib.Path | None:
+    resolved = target.resolve()
+    if (resolved / ".git").exists():
+        return None
+    for parent in resolved.parents:
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
 def _format_text(report: SecurityReport) -> str:
     lines: list[str] = [
         f"ai-sec-gate report: {report.target}",
         f"Maturity: Level {int(report.level)} ({report.level.name})",
     ]
-    if report.level == MaturityLevel.LEVEL_3_HARDENED and not report.probes and not report.findings:
+    ancestor_git = _find_ancestor_git_root(pathlib.Path(report.target))
+    if ancestor_git is not None:
+        lines.append(
+            f"  note: target is a subdirectory of git repo {ancestor_git}; "
+            f"run 'ai-sec-gate check {ancestor_git}' for repository posture checks and --prove."
+        )
+    elif report.level == MaturityLevel.LEVEL_3_HARDENED and not report.probes and not report.findings:
         if all(p.passed for p in report.posture):
             lines.append("  tip: pass --prove to verify active git hooks and reach Level 4 (LEVEL_4_VERIFIED).")
         else:
             lines.append("  tip: add CI dependency auditing and pass --prove to reach Level 4 (LEVEL_4_VERIFIED).")
+    elif report.level == MaturityLevel.LEVEL_2_NAIVE:
+        l3_failing = [p.check_id for p in report.posture if p.required_for_level <= 3 and not p.passed]
+        if report.findings and not l3_failing:
+            all_posture_ok = all(p.passed for p in report.posture)
+            probes_ok = bool(report.probes) and all(pr.blocked for pr in report.probes)
+            next_lvl = "Level 4 (LEVEL_4_VERIFIED)" if (all_posture_ok and probes_ok) else "Level 3 (LEVEL_3_HARDENED)"
+            lines.append(f"  tip: fix the {len(report.findings)} finding(s) above to reach {next_lvl}.")
+        elif not report.findings and l3_failing:
+            ids = ", ".join(l3_failing)
+            lines.append(f"  tip: resolve failing posture check(s) ({ids}) to reach Level 3 (LEVEL_3_HARDENED).")
 
     lines.append("")
     lines.append("Posture checks:")
@@ -122,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     target = pathlib.Path(args.path)
     if not target.exists():
         print(f"Error: target path '{target}' does not exist.", file=sys.stderr)
+        return 2
+    if not target.is_dir():
+        print(f"Error: target path '{target}' is not a directory.", file=sys.stderr)
         return 2
 
     if args.command == "prove":

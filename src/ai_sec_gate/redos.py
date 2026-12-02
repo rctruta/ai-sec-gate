@@ -115,7 +115,7 @@ def _escape_chars(esc: str) -> tuple[str, frozenset[str]]:
         return ("atom", frozenset("\n"))
     if esc == "r":
         return ("atom", frozenset("\r"))
-    return ("atom", frozenset([esc]) & PROBE_ALPHABET)
+    return ("atom", frozenset([esc]))
 
 
 def _parse_char_class(pattern: str, start: int) -> tuple[frozenset[str], int]:
@@ -170,8 +170,7 @@ def _parse_char_class(pattern: str, start: int) -> tuple[frozenset[str], int]:
             i += 1
             continue
 
-        if ch in PROBE_ALPHABET:
-            chars.add(ch)
+        chars.add(ch)
         prev_lit = ch
         i += 1
 
@@ -316,7 +315,7 @@ def _parse_regex(pattern: str) -> _Node:
                 stack[-1].branches[-1].append(grp)
             continue
 
-        node = _Node(kind="atom", chars=frozenset([ch]) & PROBE_ALPHABET)
+        node = _Node(kind="atom", chars=frozenset([ch]))
         i += 1
         q, i = _parse_quantifier(pattern, i)
         if q:

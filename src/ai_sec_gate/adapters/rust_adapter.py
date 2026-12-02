@@ -11,6 +11,8 @@ from typing import Any
 
 from ai_sec_gate.adapters.base import (
     LanguageAdapter,
+    has_repo_files,
+    iter_repo_files,
     iter_source_files,
     matches_normalized,
     strip_c_comments,
@@ -69,25 +71,29 @@ def _blank_cfg_test_modules(source: str) -> str:
     return "".join(chars)
 
 
-def _discover_cargo_manifests(root: pathlib.Path) -> list[pathlib.Path]:
+def _discover_cargo_manifests(root: pathlib.Path, ignore_dirs: set[str] | None = None) -> list[pathlib.Path]:
+    manifests: list[pathlib.Path] = []
     root_manifest = root / "Cargo.toml"
-    if not root_manifest.is_file():
-        return []
-    manifests = [root_manifest]
-    try:
-        data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return manifests
+    if root_manifest.is_file():
+        manifests.append(root_manifest)
+        try:
+            data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
 
-    members = data.get("workspace", {}).get("members", [])
-    if isinstance(members, list):
-        for pattern in members:
-            if not isinstance(pattern, str):
-                continue
-            for match in sorted(root.glob(pattern)):
-                candidate = match / "Cargo.toml" if match.is_dir() else match
-                if candidate.is_file() and candidate not in manifests:
-                    manifests.append(candidate)
+        members = data.get("workspace", {}).get("members", [])
+        if isinstance(members, list):
+            for pattern in members:
+                if not isinstance(pattern, str):
+                    continue
+                for match in sorted(root.glob(pattern)):
+                    candidate = match / "Cargo.toml" if match.is_dir() else match
+                    if candidate.is_file() and candidate not in manifests:
+                        manifests.append(candidate)
+
+    for entry in iter_repo_files(root, ignore_dirs if ignore_dirs is not None else set()):
+        if entry.name == "Cargo.toml" and entry not in manifests:
+            manifests.append(entry)
     return manifests
 
 
@@ -175,7 +181,11 @@ class RustAdapter(LanguageAdapter):
     language = "rust"
 
     def detect(self, root: pathlib.Path) -> bool:
-        return (root / "Cargo.toml").is_file()
+        return has_repo_files(
+            root,
+            filenames=("Cargo.toml",),
+            suffixes=(".rs",),
+        )
 
     def scan(
         self,
@@ -188,7 +198,7 @@ class RustAdapter(LanguageAdapter):
     ) -> AdapterResult:
         ignore_dirs = set(cfg["posture"]["ignore_dirs"])
         rs_files = iter_source_files(root, (".rs",), ignore_dirs)
-        manifests = _discover_cargo_manifests(root)
+        manifests = _discover_cargo_manifests(root, ignore_dirs)
         result = AdapterResult(language=self.language, detected=True, files_scanned=len(rs_files))
 
         for manifest in manifests:
