@@ -11,6 +11,7 @@ from typing import Any
 from ai_sec_gate.adapters.base import (
     LanguageAdapter,
     has_repo_files,
+    is_placeholder_secret,
     iter_repo_files,
     matches_normalized,
     normalize_ident,
@@ -35,6 +36,13 @@ JS_EQ_OP_RE = re.compile(r"(?<![=!<>])(?:===|!==|==|!=)(?!=)")
 EXPR_SPLIT_LEFT_RE = re.compile(r"[;,({?&|:\n]")
 EXPR_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|:\n]")
 EXEC_DANGER_RE = re.compile(r"(?:\beval\s*\(|\bnew\s+Function\s*\(|\bshell\s*:\s*true\b)")
+CHILD_PROCESS_IMPORT_RE = re.compile(r"\b(?:node:)?child_process\b")
+CHILD_PROCESS_EXEC_RE = re.compile(
+    r"(?:(?<!\.)\bexec(?:Sync)?\s*+\(|\b(?:cp|child_process|childProcess)\s*+\.\s*+exec(?:Sync)?\s*+\()"
+)
+XSS_DANGEROUS_HTML_RE = re.compile(r"\bdangerouslySetInnerHTML\b")
+XSS_INNER_HTML_RE = re.compile(r"\.\s*+innerHTML\s*+=(?!=)\s*+(?!['\"`]\s*+['\"`])")
+JS_EXAMPLE_IDENT_HINTS = ("example", "placeholder", "default", "sample", "template")
 TLS_BYPASS_PROP_RE = re.compile(r"\brejectUnauthorized\s*:\s*false\b")
 TLS_BYPASS_ENV_RE = re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"`]?0['\"`]?")
 JWT_DECODE_RE = re.compile(r"\b(?:jwt\s*+\.\s*+decode|decodeJwt)\s*+\(")
@@ -43,7 +51,7 @@ JWT_ALG_NONE_RE = re.compile(r"\balgorithms\s*+:\s*+\[[^\]]{0,120}?['\"`][Nn][Oo
 CORS_CRED_RE = re.compile(r"\bcredentials\s*+:\s*+true\b")
 CORS_WILDCARD_RE = re.compile(r"\borigin\s*+:\s*+(?:true\b|['\"`]\*['\"`])")
 ENV_FALLBACK_RE = re.compile(
-    r"\bprocess\s*+\.\s*+env\s*+\.\s*+([A-Za-z_][A-Za-z0-9_]*+)\s*+(?:\|\||\?\?)\s*+(['\"`])([^'\"`\n]{1,200}+)\2"
+    r"\bprocess\s*+\.\s*+env(?:\s*+\.\s*+([A-Za-z_][A-Za-z0-9_]*+)|\[\s*+(['\"`])([A-Za-z_][A-Za-z0-9_]*+)\2\s*+\])\s*+(?:\|\||\?\?)\s*+(['\"`])([^'\"`\n]{1,200}+)\4"
 )
 REGEXP_CTOR_RE = re.compile(r"\bRegExp\s*+\(\s*+(['\"`])((?:\\.|(?!\1)[^\\\n]){1,500}+)\1")
 REGEX_PRECEDERS = frozenset("=(,[!:&|?{;~+-")
@@ -126,6 +134,8 @@ def _is_js_test_or_minified(rel: str, name: str) -> bool:
         return True
     lower = name.lower()
     if lower.endswith(MINIFIED_SUFFIXES):
+        return True
+    if lower.startswith("test_"):
         return True
     return any(tok in lower for tok in (".test.", ".spec.", "_test."))
 
@@ -297,6 +307,7 @@ class JavaScriptAdapter(LanguageAdapter):
         no_comments = strip_c_comments(raw, blank_strings=False, single_quote_strings=True)
         structural = strip_c_comments(raw, blank_strings=True, single_quote_strings=True)
         file_has_jwt_verify = bool(JWT_VERIFY_RE.search(structural))
+        file_uses_child_process = bool(CHILD_PROCESS_IMPORT_RE.search(no_comments))
 
         nc_lines = no_comments.splitlines()
         st_lines = structural.splitlines()
@@ -372,6 +383,11 @@ class JavaScriptAdapter(LanguageAdapter):
                     if nc_lhs in NULLISH_TOKENS or nc_rhs in NULLISH_TOKENS:
                         continue
                     cmp_idents = set(IDENT_RE.findall(lhs)) | set(IDENT_RE.findall(rhs))
+                    if any(
+                        any(h in normalize_ident(cid) for h in JS_EXAMPLE_IDENT_HINTS)
+                        for cid in cmp_idents
+                    ):
+                        continue
                     if matches_normalized(cmp_idents, cmp_kws):
                         findings.append(
                             Finding(
@@ -386,8 +402,10 @@ class JavaScriptAdapter(LanguageAdapter):
                         )
                         break
 
-            # 4. Dynamic execution / shell=true (JS-EXEC-001)
-            if ("eval" in st_line or "Function" in st_line or "shell" in st_line) and EXEC_DANGER_RE.search(st_line):
+            # 4. Dynamic execution / shell=true / implicit-shell child_process.exec (JS-EXEC-001)
+            is_danger_exec = ("eval" in st_line or "Function" in st_line or "shell" in st_line) and EXEC_DANGER_RE.search(st_line)
+            is_cp_exec = file_uses_child_process and "exec" in st_line and CHILD_PROCESS_EXEC_RE.search(st_line)
+            if is_danger_exec or is_cp_exec:
                 findings.append(
                     Finding(
                         rule_id="JS-EXEC-001",
@@ -395,8 +413,25 @@ class JavaScriptAdapter(LanguageAdapter):
                         language=self.language,
                         path=rel,
                         line=lineno,
-                        message="Unsafe dynamic code execution (eval / new Function / shell: true) detected.",
-                        remediation="Avoid eval/Function and spawn child processes with argument arrays (shell: false).",
+                        message="Unsafe dynamic code or shell execution (eval / new Function / shell: true / child_process.exec) detected.",
+                        remediation="Avoid eval/Function and spawn child processes with execFile/spawn argument arrays (shell: false).",
+                    )
+                )
+
+            # 4b. DOM XSS sinks: dangerouslySetInnerHTML / non-empty .innerHTML assignment (JS-XSS-001)
+            if (
+                ("dangerouslySetInnerHTML" in st_line and XSS_DANGEROUS_HTML_RE.search(st_line))
+                or ("innerHTML" in nc_line and XSS_INNER_HTML_RE.search(nc_line))
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="JS-XSS-001",
+                        severity="MEDIUM",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="Unsafe HTML injection sink (`dangerouslySetInnerHTML` / `.innerHTML =`) can enable XSS.",
+                        remediation="Prefer safe text rendering (`textContent` / JSX text) or sanitize HTML with DOMPurify before rendering.",
                     )
                 )
 
@@ -470,11 +505,12 @@ class JavaScriptAdapter(LanguageAdapter):
                         )
                     )
 
-            # 9. Hardcoded secret fallback in process.env.KEY || "literal" / ?? "literal" (JS-CRED-001)
+            # 9. Hardcoded secret fallback in process.env.KEY || "literal" / process.env['KEY'] ?? "literal" (JS-CRED-001)
             if "process" in nc_line and "env" in nc_line and ("||" in nc_line or "??" in nc_line):
                 for em in ENV_FALLBACK_RE.finditer(nc_line):
-                    env_name, fallback_val = em.group(1), em.group(3).strip()
-                    if fallback_val and matches_normalized({env_name}, env_secret_kws):
+                    env_name = em.group(1) or em.group(3) or ""
+                    fallback_val = em.group(5).strip()
+                    if env_name and not is_placeholder_secret(fallback_val) and matches_normalized({env_name}, env_secret_kws):
                         findings.append(
                             Finding(
                                 rule_id="JS-CRED-001",

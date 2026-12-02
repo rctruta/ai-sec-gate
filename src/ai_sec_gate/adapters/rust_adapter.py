@@ -39,6 +39,12 @@ RS_SPLIT_RIGHT_RE = re.compile(r"[;,)}?&|\n]|(?<!:):(?!:)")
 RS_REGEX_NEW_RE = re.compile(
     r"\bRegex\s*+::\s*+new\s*+\(\s*+(?:r#*\"([^\n\"]{1,500}+)\"#*|\"((?:\\.|[^\"\\\n]){1,500}+)\")"
 )
+RS_SHELL_CMD_RE = re.compile(
+    r"\bCommand\s*+::\s*+new\s*+\(\s*+\"(?:sh|bash|zsh|dash|cmd(?:\.exe)?|powershell(?:\.exe)?)\"\s*+\)"
+)
+RS_TLS_BYPASS_RE = re.compile(
+    r"\.\s*+danger_accept_invalid_(?:certs|hostnames)\s*+\(\s*+true\s*+\)"
+)
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
@@ -300,12 +306,13 @@ class RustAdapter(LanguageAdapter):
         cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
 
         uses_backtracking_regex_crate = "fancy_regex" in prod_raw or "pcre2" in prod_raw
+        needs_no_comments = uses_backtracking_regex_crate or "Command" in prod_raw
         no_comments = (
             strip_c_comments(prod_raw, blank_strings=False, single_quote_strings=False)
-            if uses_backtracking_regex_crate
+            if needs_no_comments
             else ""
         )
-        nc_lines = no_comments.splitlines() if uses_backtracking_regex_crate else []
+        nc_lines = no_comments.splitlines() if needs_no_comments else []
         raw_lines = prod_raw.splitlines()
         st_lines = structural.splitlines()
         rs_scopes = _compute_rs_fn_scopes(st_lines)
@@ -330,6 +337,35 @@ class RustAdapter(LanguageAdapter):
                             )
                         )
                         break
+
+            # 0b. Shell command invocation (RS-EXEC-001) & TLS certificate bypass (RS-TLS-001)
+            if idx < len(nc_lines) and "Command" in nc_lines[idx] and RS_SHELL_CMD_RE.search(nc_lines[idx]):
+                cmd_window = "\n".join(nc_lines[idx : min(len(nc_lines), idx + 4)])
+                if '"-c"' in cmd_window or '"/C"' in cmd_window or '"/c"' in cmd_window or '"-Command"' in cmd_window:
+                    findings.append(
+                        Finding(
+                            rule_id="RS-EXEC-001",
+                            severity="HIGH",
+                            language=self.language,
+                            path=rel,
+                            line=lineno,
+                            message="Shell command invocation via `Command::new(shell)` with `-c`/`/C` enables command injection.",
+                            remediation="Invoke the target binary directly with `Command::new(prog).args([...])` instead of through a shell.",
+                        )
+                    )
+
+            if "danger_accept_invalid_" in st_line and RS_TLS_BYPASS_RE.search(st_line):
+                findings.append(
+                    Finding(
+                        rule_id="RS-TLS-001",
+                        severity="HIGH",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="TLS certificate or hostname verification disabled (`danger_accept_invalid_certs/hostnames(true)`).",
+                        remediation="Remove `danger_accept_invalid_certs(true)` and trust a custom root CA certificate if needed.",
+                    )
+                )
 
             # 1. Undocumented unsafe blocks / impls (RS-UNSAFE-001; matches clippy::undocumented_unsafe_blocks)
             if UNSAFE_BLOCK_OR_IMPL_RE.search(st_line) and not _has_safety_comment(raw_lines, idx):

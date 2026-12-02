@@ -7,6 +7,7 @@ import subprocess
 import tomllib
 from typing import Any
 
+from ai_sec_gate.adapters.base import strip_yaml_comments
 from ai_sec_gate.models import PostureCheck
 
 USES_RE = re.compile(r"^[ \t]*+(?:-[ \t]*+)?uses:[ \t]*+([^\s#]+)", re.MULTILINE)
@@ -52,12 +53,14 @@ def _check_env_hygiene(root: pathlib.Path) -> PostureCheck:
 def _check_secret_scanning(root: pathlib.Path) -> PostureCheck:
     pre_commit = root / ".pre-commit-config.yaml"
     if pre_commit.is_file():
-        text = pre_commit.read_text(encoding="utf-8", errors="ignore").lower()
+        text = strip_yaml_comments(pre_commit.read_text(encoding="utf-8", errors="ignore")).lower()
         if "gitleaks" in text or "detect-secrets" in text or "trufflehog" in text:
             return PostureCheck("POSTURE-SECRETS", True, 3, "Secret scanner declared in .pre-commit-config.yaml.")
     pre_push = root / ".githooks" / "pre-push"
-    if pre_push.is_file() and "gitleaks" in pre_push.read_text(encoding="utf-8", errors="ignore"):
-        return PostureCheck("POSTURE-SECRETS", True, 3, "gitleaks guard present in .githooks/pre-push.")
+    if pre_push.is_file():
+        text = strip_yaml_comments(pre_push.read_text(encoding="utf-8", errors="ignore"))
+        if "gitleaks" in text:
+            return PostureCheck("POSTURE-SECRETS", True, 3, "gitleaks guard present in .githooks/pre-push.")
     return PostureCheck("POSTURE-SECRETS", False, 3, "No secret scanner (e.g. gitleaks) wired in hooks.")
 
 
@@ -97,11 +100,11 @@ def _check_sast_configured(root: pathlib.Path) -> PostureCheck:
         except tomllib.TOMLDecodeError:
             pass
         for wf in _workflow_files(root):
-            if "clippy" in wf.read_text(encoding="utf-8", errors="ignore"):
+            if "clippy" in strip_yaml_comments(wf.read_text(encoding="utf-8", errors="ignore")):
                 return PostureCheck("POSTURE-SAST", True, 3, f"cargo clippy enforced in {wf.name}.")
 
     pre_commit = root / ".pre-commit-config.yaml"
-    if pre_commit.is_file() and "ai-sec-gate" in pre_commit.read_text(encoding="utf-8", errors="ignore"):
+    if pre_commit.is_file() and "ai-sec-gate" in strip_yaml_comments(pre_commit.read_text(encoding="utf-8", errors="ignore")):
         return PostureCheck("POSTURE-SAST", True, 3, "ai-sec-gate wired in .pre-commit-config.yaml.")
 
     for js_cfg in ("eslint.config.js", "eslint.config.mjs", ".eslintrc.json", ".eslintrc.js", "biome.json"):
@@ -163,7 +166,7 @@ def _check_ci_dep_audit(root: pathlib.Path) -> PostureCheck:
         "--with-deps-audit",
     )
     for wf in workflows:
-        text = wf.read_text(encoding="utf-8", errors="ignore")
+        text = strip_yaml_comments(wf.read_text(encoding="utf-8", errors="ignore"))
         for tok in audit_tokens:
             if tok in text:
                 return PostureCheck("POSTURE-DEP-AUDIT", True, 4, f"CI dependency audit ('{tok}') found in {wf.name}.")

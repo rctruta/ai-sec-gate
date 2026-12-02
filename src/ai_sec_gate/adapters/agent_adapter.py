@@ -8,7 +8,7 @@ import re
 from typing import Any
 import urllib.parse
 
-from ai_sec_gate.adapters.base import LanguageAdapter, iter_repo_files
+from ai_sec_gate.adapters.base import LanguageAdapter, is_placeholder_secret, iter_repo_files
 from ai_sec_gate.models import AdapterResult, Finding
 
 # Bidirectional control codepoints (Trojan Source CVE-2021-42574).
@@ -55,12 +55,24 @@ UNICODE_SCAN_SUFFIXES = (
     ".toml",
     ".json",
     ".mdc",
+    ".md",
 )
 
 PINNED_NPM_SPEC_RE = re.compile(r"^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+@[0-9]+\.[0-9]+\.[0-9]+")
 PINNED_PY_SPEC_RE = re.compile(r"^[A-Za-z0-9._-]+==[0-9]+\.[0-9]+")
 PINNED_GIT_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
-PLACEHOLDER_SECRET_TOKENS = ("YOUR_", "REPLACE_", "CHANGE_ME", "EXAMPLE", "PLACEHOLDER", "TODO", "<", "${", "$")
+PINNED_DOCKER_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+PINNED_DOCKER_TAG_RE = re.compile(r":[0-9]+\.[0-9]+")
+MCP_CONFIG_REL_PATHS = frozenset(
+    {
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+        ".windsurf/mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        "claude_desktop_config.json",
+    }
+)
 
 
 def _classify_dangerous_codepoint(cp: int, *, char_index: int, is_instruction_file: bool) -> str | None:
@@ -76,20 +88,40 @@ def _classify_dangerous_codepoint(cp: int, *, char_index: int, is_instruction_fi
 
 
 def _is_pinned_package_spec(spec: str) -> bool:
-    if not spec or spec.endswith("@latest"):
+    if not spec or spec.endswith(("@latest", ":latest")):
         return False
-    if PINNED_NPM_SPEC_RE.match(spec) or PINNED_PY_SPEC_RE.match(spec) or PINNED_GIT_SHA_RE.search(spec):
+    if (
+        PINNED_NPM_SPEC_RE.match(spec)
+        or PINNED_PY_SPEC_RE.match(spec)
+        or PINNED_GIT_SHA_RE.search(spec)
+        or PINNED_DOCKER_DIGEST_RE.search(spec)
+        or PINNED_DOCKER_TAG_RE.search(spec)
+    ):
         return True
     return False
 
 
 def _extract_runner_pkg_spec(command: str, args: list[str]) -> str | None:
-    """Return the target package specifier passed to npx / bunx / uvx / pipx, if any."""
+    """Return the target package/image specifier passed to npx / bunx / uvx / pipx / uv tool run / docker run."""
     cmd_base = os.path.basename(command).lower()
     i = 0
     n = len(args)
     if cmd_base in ("pnpm", "yarn") and n >= 1 and args[0] == "dlx":
         i = 1
+    elif cmd_base == "uv" and n >= 2 and args[0] == "tool" and args[1] == "run":
+        i = 2
+    elif cmd_base in ("docker", "podman") and n >= 1 and args[0] == "run":
+        i = 1
+        while i < n:
+            tok = str(args[i])
+            if tok in ("-e", "--env", "-v", "--volume", "-p", "--publish", "-u", "--user", "-w", "--workdir", "--name", "--network", "--entrypoint") and i + 1 < n:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return tok
+        return None
     elif cmd_base not in ("npx", "bunx", "uvx", "pipx"):
         return None
 
@@ -113,10 +145,7 @@ def _looks_like_literal_secret(val: str) -> bool:
     stripped = val.strip()
     if len(stripped) < 8:
         return False
-    if stripped.startswith(("$", "{", "<", "env:")):
-        return False
-    upper = stripped.upper()
-    return not any(tok in upper for tok in PLACEHOLDER_SECRET_TOKENS)
+    return not is_placeholder_secret(stripped)
 
 
 class AgentSurfaceAdapter(LanguageAdapter):
@@ -157,7 +186,7 @@ class AgentSurfaceAdapter(LanguageAdapter):
             if is_instr or fname.endswith(UNICODE_SCAN_SUFFIXES):
                 unicode_candidates.append((entry, is_instr))
 
-            if fname in mcp_names or rel in (".cursor/mcp.json", ".vscode/mcp.json", ".windsurf/mcp.json"):
+            if fname in mcp_names or rel in MCP_CONFIG_REL_PATHS:
                 mcp_files.append(entry)
 
         result = AdapterResult(

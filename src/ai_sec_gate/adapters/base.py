@@ -175,6 +175,61 @@ def matches_normalized(identifiers: set[str], keywords: list[str]) -> bool:
     return False
 
 
+PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
+    "YOUR_",
+    "YOUR-",
+    "MY-TOKEN",
+    "MY_TOKEN",
+    "MY-API-KEY",
+    "MY_API_KEY",
+    "REPLACE_",
+    "REPLACE-",
+    "CHANGE_ME",
+    "CHANGE-ME",
+    "REMOVE_ME",
+    "REMOVE-ME",
+    "EXAMPLE",
+    "PLACEHOLDER",
+    "TODO",
+    "DUMMY",
+    "INSERT_",
+    "<",
+    "${",
+    "$",
+)
+
+
+def is_placeholder_secret(val: str) -> bool:
+    """Return True if `val` is an obvious non-secret placeholder (e.g. 'your-token', 'remove-me')."""
+    stripped = val.strip()
+    if not stripped:
+        return True
+    if stripped.startswith(("$", "{", "<", "env:")):
+        return True
+    upper = stripped.upper()
+    return any(tok in upper for tok in PLACEHOLDER_SECRET_MARKERS)
+
+
+def strip_yaml_comments(text: str) -> str:
+    """Strip `#` comments outside quotes from YAML/config lines while preserving line count."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        in_single = False
+        in_double = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if ch == "'" and not in_double:
+                in_single = not in_single
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+            elif ch == "#" and not in_single and not in_double:
+                if idx == 0 or line[idx - 1].isspace():
+                    cut = idx
+                    break
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
 def strip_c_comments(
     source: str,
     *,
