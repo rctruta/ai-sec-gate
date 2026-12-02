@@ -65,6 +65,8 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.pw_keywords: list[str] = [k.lower() for k in crypto["password_identifiers"]]
         self.secret_cmp_keywords: list[str] = [k.lower() for k in crypto["secret_compare_identifiers"]]
         self.untrusted_path_keywords: list[str] = [k.lower() for k in crypto["untrusted_path_identifiers"]]
+        self.secret_env_keywords: list[str] = [k.lower() for k in crypto["secret_env_identifiers"]]
+        self.credential_constructors: set[str] = set(crypto["credential_constructors"])
         self.fn_scope_names: list[set[str]] = []
         self.fn_names: list[str] = []
         self.fn_has_path_guard: list[bool] = []
@@ -74,6 +76,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.jwt_decode_funcs: set[str] = set()
         self.torch_load_funcs: set[str] = set()
         self.os_path_join_funcs: set[str] = set()
+        self.os_getenv_funcs: set[str] = set()
         self.safe_const_rel_paths: set[str] = set()
         self.findings: list[Finding] = []
 
@@ -100,6 +103,10 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for alias in node.names:
                 if alias.name == "join":
                     self.os_path_join_funcs.add(alias.asname or "join")
+        elif node.module == "os":
+            for alias in node.names:
+                if alias.name == "getenv":
+                    self.os_getenv_funcs.add(alias.asname or "getenv")
         self.generic_visit(node)
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -208,6 +215,100 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             self._check_jwt_and_cors(node)
             self._check_ai_model_loading(node)
             self._check_os_path_join(node)
+            self._check_credential_fallbacks(node)
+        self.generic_visit(node)
+
+    def _is_env_lookup_for_secret(self, node: ast.AST) -> str | None:
+        """Return secret env var name if `node` is `os.getenv(KEY)` / `os.environ.get(KEY)`."""
+        if not isinstance(node, ast.Call) or not node.args:
+            return None
+        if not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+            return None
+        is_os_getenv = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "getenv"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "os"
+        ) or (isinstance(node.func, ast.Name) and node.func.id in self.os_getenv_funcs)
+        is_environ_get = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "environ"
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "os"
+        )
+        if not (is_os_getenv or is_environ_get):
+            return None
+        env_key = node.args[0].value
+        if _matches_any({env_key.lower()}, self.secret_env_keywords):
+            return env_key
+        return None
+
+    def _check_credential_fallbacks(self, node: ast.Call) -> None:
+        # 1. os.getenv("SECRET_PASSWORD", "literal") / os.environ.get("API_TOKEN", "literal")
+        env_key = self._is_env_lookup_for_secret(node)
+        if env_key is not None:
+            default_expr: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+            if default_expr is None:
+                for kw in node.keywords:
+                    if kw.arg == "default":
+                        default_expr = kw.value
+                        break
+            if isinstance(default_expr, ast.Constant) and isinstance(default_expr.value, str) and default_expr.value.strip():
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-CRED-001",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"Hardcoded secret fallback literal in env lookup for '{env_key}'.",
+                        remediation="Remove the literal default (use `os.environ[...]` or default to `None` / `''` and fail fast when unset).",
+                    )
+                )
+            return
+
+        # 2. Positional credential constructors: Credentials("admin", "password"), BasicAuth("u", "p")
+        ctor_name = _base_class_name(node.func)
+        if (
+            ctor_name in self.credential_constructors
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value.strip()
+        ):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-CRED-001",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"Hardcoded positional secret literal passed to `{ctor_name}(...)`.",
+                    remediation="Load credentials from environment variables or a secret manager rather than hardcoding literals.",
+                )
+            )
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        if not self.is_test_file and isinstance(node.op, ast.Or) and len(node.values) >= 2:
+            env_key: str | None = None
+            for val in node.values:
+                if env_key is None:
+                    env_key = self._is_env_lookup_for_secret(val)
+                elif isinstance(val, ast.Constant) and isinstance(val.value, str) and val.value.strip():
+                    self.findings.append(
+                        Finding(
+                            rule_id="PY-CRED-001",
+                            severity="HIGH",
+                            language="python",
+                            path=self.rel_path,
+                            line=node.lineno,
+                            message=f"Hardcoded secret `or` fallback literal for env var '{env_key}'.",
+                            remediation="Fail fast when required secret environment variables are unset instead of falling back to a hardcoded string.",
+                        )
+                    )
+                    break
         self.generic_visit(node)
 
     def _check_jwt_and_cors(self, node: ast.Call) -> None:
@@ -753,18 +854,29 @@ class PythonAdapter(LanguageAdapter):
             )
             return
 
+        merged_vulns: dict[tuple[str, str, str], list[str]] = {}
         for dep in data.get("dependencies", []):
+            dep_name = str(dep.get("name", ""))
+            dep_ver = str(dep.get("version", ""))
             for vuln in dep.get("vulns", []):
-                vid = vuln.get("id", "CVE-UNKNOWN")
-                fix_vers = ", ".join(vuln.get("fix_versions", [])) or "latest patched release"
-                result.findings.append(
-                    Finding(
-                        rule_id=f"PY-DEP-{vid}",
-                        severity="HIGH",
-                        language="python",
-                        path="pyproject.toml",
-                        line=1,
-                        message=f"Vulnerable dependency {dep.get('name')}=={dep.get('version')} ({vid}).",
-                        remediation=f"Upgrade {dep.get('name')} to {fix_vers}.",
-                    )
+                vid = str(vuln.get("id", "CVE-UNKNOWN"))
+                key = (dep_name, dep_ver, vid)
+                fixes = merged_vulns.setdefault(key, [])
+                for fv in vuln.get("fix_versions", []):
+                    fv_str = str(fv)
+                    if fv_str and fv_str not in fixes:
+                        fixes.append(fv_str)
+
+        for (dep_name, dep_ver, vid), fixes in merged_vulns.items():
+            fix_vers = ", ".join(fixes) or "latest patched release"
+            result.findings.append(
+                Finding(
+                    rule_id=f"PY-DEP-{vid}",
+                    severity="HIGH",
+                    language="python",
+                    path="pyproject.toml",
+                    line=1,
+                    message=f"Vulnerable dependency {dep_name}=={dep_ver} ({vid}).",
+                    remediation=f"Upgrade {dep_name} to {fix_vers}.",
                 )
+            )

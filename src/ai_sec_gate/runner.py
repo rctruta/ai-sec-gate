@@ -25,9 +25,9 @@ def compute_maturity(
     level_1_rules: set[str] | None = None,
 ) -> MaturityLevel:
     l1_rules = level_1_rules if level_1_rules is not None else {"PY-CRYPTO-001", "PY-CRYPTO-003"}
-    posture_map = {p.check_id: p.passed for p in posture}
+    env_check = next((p for p in posture if p.check_id == "POSTURE-ENV"), None)
 
-    if not posture_map.get("POSTURE-ENV", False):
+    if env_check is not None and not env_check.passed and env_check.required_for_level == 1:
         return MaturityLevel.LEVEL_1_BROKEN
     if any(f.rule_id in l1_rules or f.severity == "CRITICAL" for f in findings):
         return MaturityLevel.LEVEL_1_BROKEN

@@ -43,9 +43,9 @@ def _check_env_hygiene(root: pathlib.Path) -> PostureCheck:
             tracked = False
 
     if tracked:
-        return PostureCheck("POSTURE-ENV", False, 2, ".env is tracked in git.")
+        return PostureCheck("POSTURE-ENV", False, 1, ".env is tracked in git.")
     if not ignored:
-        return PostureCheck("POSTURE-ENV", False, 2, ".env is missing from .gitignore.")
+        return PostureCheck("POSTURE-ENV", False, 3, ".env is missing from .gitignore.")
     return PostureCheck("POSTURE-ENV", True, 2, ".env is gitignored and untracked.")
 
 
