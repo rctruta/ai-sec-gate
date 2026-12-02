@@ -457,6 +457,62 @@ def test_js_linear_time_on_minified_code_and_bundle_skip(tmp_path: pathlib.Path)
     assert any("Skipped 1 minified/bundled JS artifact" in n for n in js_res.notes)
 
 
+def test_js_supply_001_skips_zero_dep_package_json_and_ci_sha_lists_all_workflows(tmp_path: pathlib.Path) -> None:
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    # Zero-dependency package.json (e.g. vanilla JS scripts only) must NOT trigger JS-SUPPLY-001.
+    (tmp_path / "package.json").write_text('{"name": "ext", "scripts": {"test": "node --test"}}\n', encoding="utf-8")
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "jobs:\n  t:\n    steps:\n      - uses: actions/checkout@v4\n      - uses: astral-sh/setup-uv@v5\n      - uses: actions/cache@v4\n",
+        encoding="utf-8",
+    )
+    (wf_dir / "update_snapshots.yml").write_text(
+        "jobs:\n  s:\n    steps:\n      - uses: actions/checkout@v4\n",
+        encoding="utf-8",
+    )
+
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    assert not any(f.rule_id == "JS-SUPPLY-001" for f in report.findings)
+    sha_check = next(p for p in report.posture if p.check_id == "POSTURE-CI-SHA")
+    assert not sha_check.passed
+    assert "ci.yml" in sha_check.detail
+    assert "update_snapshots.yml" in sha_check.detail
+    assert "+1 more" in sha_check.detail
+
+    # Once dependencies are declared without a lockfile, JS-SUPPLY-001 MUST fire.
+    (tmp_path / "package.json").write_text('{"name": "ext", "dependencies": {"zod": "^3.0.0"}}\n', encoding="utf-8")
+    report_with_dep = evaluate_repository(tmp_path, no_external_sast=True)
+    assert any(f.rule_id == "JS-SUPPLY-001" for f in report_with_dep.findings)
+
+
+def test_ruff_s506_exempts_base_loader_and_safe_loader_subclasses(tmp_path: pathlib.Path) -> None:
+    from ai_sec_gate.adapters.python_adapter import _is_safe_yaml_loader_s506
+
+    sample = tmp_path / "yaml_loaders.py"
+    sample.write_text(
+        (
+            "import yaml\n\n"
+            "class UniqueKeyLoader(yaml.SafeLoader):\n"
+            "    pass\n\n"
+            "class StrictSubLoader(UniqueKeyLoader):\n"
+            "    pass\n\n"
+            "def parse_all(raw: str) -> tuple[object, object, object, object]:\n"
+            "    a = yaml.load(raw, Loader=yaml.BaseLoader)\n"
+            "    b = yaml.load(raw, Loader=UniqueKeyLoader)\n"
+            "    c = yaml.load(raw, Loader=StrictSubLoader)\n"
+            "    d = yaml.load(raw, Loader=yaml.UnsafeLoader)\n"
+            "    return a, b, c, d\n"
+        ),
+        encoding="utf-8",
+    )
+    cache: dict[pathlib.Path, object] = {}
+    assert _is_safe_yaml_loader_s506(sample, 10, cache) is True   # BaseLoader
+    assert _is_safe_yaml_loader_s506(sample, 11, cache) is True   # direct SafeLoader subclass
+    assert _is_safe_yaml_loader_s506(sample, 12, cache) is True   # transitive SafeLoader subclass
+    assert _is_safe_yaml_loader_s506(sample, 13, cache) is False  # UnsafeLoader must stay flagged
+
+
 def test_v040_unicode_mcp_jwt_cors_model_and_path_traversal_rules(tmp_path: pathlib.Path) -> None:
     (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")

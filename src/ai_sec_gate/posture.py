@@ -139,8 +139,15 @@ def _check_ci_sha_pinning(root: pathlib.Path, sha_len: int) -> PostureCheck:
                 unpinned.append(f"{wf.name}:{ref}")
 
     if unpinned:
+        affected_wfs = list(dict.fromkeys(item.split(":", 1)[0] for item in unpinned))
         sample = ", ".join(unpinned[:3])
-        return PostureCheck("POSTURE-CI-SHA", False, 3, f"Unpinned GitHub Action reference(s): {sample}")
+        extra = f" (+{len(unpinned) - 3} more)" if len(unpinned) > 3 else ""
+        return PostureCheck(
+            "POSTURE-CI-SHA",
+            False,
+            3,
+            f"{len(unpinned)} unpinned GitHub Action reference(s) across {len(affected_wfs)} workflow(s) ({', '.join(affected_wfs)}): {sample}{extra}",
+        )
     return PostureCheck("POSTURE-CI-SHA", True, 3, f"All {len(workflows)} workflow(s) pin actions to {sha_len}-char SHAs.")
 
 
