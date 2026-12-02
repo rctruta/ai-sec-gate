@@ -42,6 +42,8 @@ CHILD_PROCESS_EXEC_RE = re.compile(
 )
 XSS_DANGEROUS_HTML_RE = re.compile(r"\bdangerouslySetInnerHTML\b")
 XSS_INNER_HTML_RE = re.compile(r"\.\s*+innerHTML\s*+=(?!=)\s*+(?!['\"`]\s*+['\"`])")
+JS_PATH_JOIN_RE = re.compile(r"\bpath\s*+\.\s*+(?:join|resolve)\s*+\(([^()]{1,240}+)\)")
+JS_PATH_GUARD_RE = re.compile(r"\b(?:startsWith|basename|relative)\s*+\(")
 JS_EXAMPLE_IDENT_HINTS = ("example", "placeholder", "default", "sample", "template")
 TLS_BYPASS_PROP_RE = re.compile(r"\brejectUnauthorized\s*:\s*false\b")
 TLS_BYPASS_ENV_RE = re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"`]?0['\"`]?")
@@ -303,11 +305,13 @@ class JavaScriptAdapter(LanguageAdapter):
         cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
         rand_kws = list(crypto_cfg["random_secret_identifiers"])
         env_secret_kws = list(crypto_cfg["secret_env_identifiers"])
+        untrusted_path_kws = list(crypto_cfg["untrusted_path_identifiers"])
 
         no_comments = strip_c_comments(raw, blank_strings=False, single_quote_strings=True)
         structural = strip_c_comments(raw, blank_strings=True, single_quote_strings=True)
         file_has_jwt_verify = bool(JWT_VERIFY_RE.search(structural))
         file_uses_child_process = bool(CHILD_PROCESS_IMPORT_RE.search(no_comments))
+        file_has_path_guard = bool(JS_PATH_GUARD_RE.search(structural))
 
         nc_lines = no_comments.splitlines()
         st_lines = structural.splitlines()
@@ -520,6 +524,27 @@ class JavaScriptAdapter(LanguageAdapter):
                                 line=lineno,
                                 message=f"Hardcoded secret fallback literal for `process.env.{env_name}`.",
                                 remediation="Throw an error when required secret environment variables are unset instead of falling back to a hardcoded string.",
+                            )
+                        )
+                        break
+
+            # 10. Node.js path.join / path.resolve with untrusted path argument without containment guard (JS-PATH-001)
+            if not file_has_path_guard and "path" in st_line and ("join" in st_line or "resolve" in st_line):
+                for pm in JS_PATH_JOIN_RE.finditer(st_line):
+                    parts = [p.strip() for p in pm.group(1).split(",") if p.strip()]
+                    if len(parts) < 2:
+                        continue
+                    tail_idents = set(IDENT_RE.findall(" ".join(parts[1:])))
+                    if tail_idents and matches_normalized(tail_idents, untrusted_path_kws):
+                        findings.append(
+                            Finding(
+                                rule_id="JS-PATH-001",
+                                severity="HIGH",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message="`path.join()`/`path.resolve()` with untrusted path segment allows directory traversal (`..` or leading `/`).",
+                                remediation="Resolve the candidate path and verify `resolved.startsWith(path.resolve(baseDir) + path.sep)` (or strip directory segments with `path.basename`).",
                             )
                         )
                         break

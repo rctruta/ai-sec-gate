@@ -1345,14 +1345,24 @@ def test_p2_js_bracket_env_child_process_exec_and_xss(tmp_path: pathlib.Path) ->
         'export function parse(s: string) { return /^[a-z]+$/.exec(s); }\n',
         encoding="utf-8",
     )
+    # Node path traversal: unguarded path.join(base, userPath) fires JS-PATH-001; guarded with startsWith stays quiet
+    (tmp_path / "src" / "files_bad.ts").write_text(
+        'import path from "node:path";\nexport function readUpload(base: string, userPath: string) { return path.join(base, userPath); }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "files_ok.ts").write_text(
+        'import path from "node:path";\nexport function readSafe(base: string, userPath: string) {\n  const full = path.resolve(base, userPath);\n  if (!full.startsWith(path.resolve(base) + path.sep)) throw new Error("escape");\n  return full;\n}\n',
+        encoding="utf-8",
+    )
 
     report = evaluate_repository(tmp_path, no_external_sast=True)
     rules = [f.rule_id for f in report.findings]
     assert rules.count("JS-CRED-001") == 1
     assert rules.count("JS-EXEC-001") == 1
     assert rules.count("JS-XSS-001") == 2
+    assert rules.count("JS-PATH-001") == 1
     assert "JS-AUTH-004" not in rules
-    assert all(f.path == "src/app.tsx" for f in report.findings)
+    assert {f.path for f in report.findings} == {"src/app.tsx", "src/files_bad.ts"}
 
 
 def test_p2_rust_shell_exec_and_tls_bypass(tmp_path: pathlib.Path) -> None:
