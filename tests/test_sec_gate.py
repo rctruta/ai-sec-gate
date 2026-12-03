@@ -1492,6 +1492,9 @@ def test_composite_github_action_pinned_and_injection_safe() -> None:
     assert "${{ inputs." not in run_block
     assert "--sarif" in run_block
     assert "--badge" in run_block
+    desc_line = next(line for line in text.splitlines() if line.startswith("description:"))
+    desc_val = desc_line.split(":", 1)[1].strip()
+    assert 0 < len(desc_val) <= 125, f"Marketplace action.yml description must be <= 125 chars, got {len(desc_val)}"
 
 
 def test_redos_verbose_flag_strips_comments_and_whitespace(tmp_path: pathlib.Path) -> None:
