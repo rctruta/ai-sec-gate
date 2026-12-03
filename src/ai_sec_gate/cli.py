@@ -93,14 +93,19 @@ def build_parser() -> argparse.ArgumentParser:
     check_p.add_argument("path", nargs="?", default=".", help="Target repository path (default: current directory).")
     check_p.add_argument(
         "--format",
-        choices=("text", "json", "shields"),
+        choices=("text", "json", "shields", "sarif"),
         default="text",
-        help="Output format ('shields' emits Shields.io Endpoint v1 JSON).",
+        help="Output format ('shields' emits Shields.io Endpoint v1 JSON; 'sarif' emits SARIF v2.1.0).",
     )
     check_p.add_argument(
         "--badge",
         metavar="FILE",
         help="Write a Shields.io Endpoint v1 JSON badge file reflecting actual Level 1-4 posture.",
+    )
+    check_p.add_argument(
+        "--sarif",
+        metavar="FILE",
+        help="Write a SARIF v2.1.0 report file for GitHub Code Scanning / Security tab ingestion.",
     )
     check_p.add_argument(
         "--min-level",
@@ -172,10 +177,17 @@ def main(argv: list[str] | None = None) -> int:
             badge_path.parent.mkdir(parents=True, exist_ok=True)
             badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
 
+        if args.sarif:
+            sarif_path = pathlib.Path(args.sarif)
+            sarif_path.parent.mkdir(parents=True, exist_ok=True)
+            sarif_path.write_text(json.dumps(report.to_sarif(__version__), indent=2) + "\n", encoding="utf-8")
+
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
     elif args.format == "shields":
         print(json.dumps(report.to_shields_badge(), indent=2))
+    elif args.format == "sarif":
+        print(json.dumps(report.to_sarif(__version__), indent=2))
     else:
         print(_format_text(report))
 
