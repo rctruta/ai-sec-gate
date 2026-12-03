@@ -215,3 +215,300 @@ allowed_pypi_download_hosts = ["files.pythonhosted.org", "pypi.org"]
 max_download_bytes = 104857600
 clone_timeout_seconds = 90
 http_timeout_seconds = 30
+
+# Rule knowledge base for owner-ready Markdown reports and `ai-sec-gate explain`.
+[rule_docs.SEC-UNICODE-001]
+title = "Invisible Unicode or Trojan Source Control Characters"
+cwe = "CWE-116"
+owasp = "OWASP LLM01:2025 Prompt Injection"
+why = "Bidi overrides (Trojan Source) and invisible Unicode tag characters hide instructions from human reviewers while remaining readable to compilers and AI coding agents."
+action = "Strip all invisible bidi/tag/zero-width code points from source, Markdown, and agent instruction files and reject them in pre-commit."
+
+[rule_docs.MCP-SUPPLY-001]
+title = "Unpinned or Unencrypted MCP Server Supply Chain"
+cwe = "CWE-829"
+owasp = "OWASP LLM03:2025 Supply Chain"
+why = "Running unpinned npx/uvx/docker MCP servers (`@latest`, `-y`) or plaintext HTTP endpoints executes arbitrary third-party code on every agent invocation without version verification."
+action = "Pin MCP packages to exact versions or SHA-256 container digests and require HTTPS for remote MCP endpoints."
+
+[rule_docs.MCP-SECRET-001]
+title = "Hardcoded Secret in MCP Configuration"
+cwe = "CWE-798"
+owasp = "OWASP A07:2021 Identification & Authentication Failures"
+why = "Literal API tokens stored in `.mcp.json` or editor MCP configs leak into git history and are readable by any local tool or agent."
+action = "Replace hardcoded tokens with environment variable references (`${API_KEY}`), keep `.env` gitignored, and rotate any exposed credential."
+
+[rule_docs.PY-CRYPTO-001]
+title = "Broken Cryptographic Hash (MD4 / MD5 / SHA-1)"
+cwe = "CWE-328"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "MD4, MD5, and SHA-1 are vulnerable to practical collision attacks and must never be used for security integrity, signatures, or passwords."
+action = "Use SHA-256/SHA-3 for integrity, or pass `usedforsecurity=False` when MD5/SHA-1 is strictly required for non-security cache keys."
+
+[rule_docs.PY-CRYPTO-002]
+title = "Fast Hash or Weak KDF Applied to Password Material"
+cwe = "CWE-916"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Unsalted or fast hashes (`sha256`, `blake2b`, low-iteration PBKDF2) allow GPUs to brute-force billions of password guesses per second if hashes leak."
+action = "Use a memory-hard salted KDF (`hashlib.scrypt`, `argon2-cffi`, or `bcrypt`) or `pbkdf2_hmac` with >= 100,000 iterations and a unique per-user random salt."
+
+[rule_docs.PY-CRYPTO-003]
+title = "Homegrown Toy Cipher (Caesar / XOR / Shift)"
+cwe = "CWE-327"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Character-shift or repeating-key XOR ciphers provide zero real confidentiality and are trivially broken by frequency or known-plaintext analysis."
+action = "Replace custom obfuscation with authenticated encryption (AES-GCM or ChaCha20-Poly1305 via `cryptography`)."
+
+[rule_docs.PY-AUTH-004]
+title = "Timing-Unsafe Secret or Digest Comparison (`==`)"
+cwe = "CWE-208"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Standard `==` short-circuits on the first differing byte, creating timing side-channels that let attackers recover HMAC tags, API keys, or reset tokens byte-by-byte."
+action = "Compare secrets, API keys, and cryptographic digests with `hmac.compare_digest(a, b)`."
+
+[rule_docs.PY-AUTH-005]
+title = "JWT Signature Verification Bypass"
+cwe = "CWE-347"
+owasp = "OWASP A07:2021 Identification & Authentication Failures"
+why = "Disabling JWT signature verification or allowing `alg: none` lets any caller forge arbitrary identities, roles, and claims."
+action = "Keep signature verification enabled and pass an explicit allowlist of algorithms (e.g. `algorithms=['HS256']` or `['RS256']`)."
+
+[rule_docs.PY-CRED-001]
+title = "Hardcoded Secret Fallback or Literal Credential"
+cwe = "CWE-798"
+owasp = "OWASP A07:2021 Identification & Authentication Failures"
+why = "Default secret literals in `os.getenv('SECRET', 'dev-secret')` silently ship predictable credentials to production whenever an environment variable is missing."
+action = "Remove fallback literals and fail closed (`os.environ['SECRET']` or raise `ValueError`) when required secrets are absent."
+
+[rule_docs.PY-NET-001]
+title = "Credentialed Wildcard CORS (`*` + `allow_credentials=True`)"
+cwe = "CWE-942"
+owasp = "OWASP A05:2021 Security Misconfiguration"
+why = "Combining wildcard CORS origins with credentials exposes authenticated API endpoints to cross-origin data theft from malicious sites."
+action = "Replace `'*'` with an explicit allowlist of trusted origins whenever `allow_credentials=True` is enabled."
+
+[rule_docs.PY-PATH-001]
+title = "Unguarded Path Join / Path Traversal (`os.path.join` or `Path / untrusted`)"
+cwe = "CWE-22"
+owasp = "OWASP A01:2021 Broken Access Control"
+why = "In Python, `os.path.join(base, '/etc/passwd')` and `Path(base) / '/etc/passwd'` completely discard `base` on absolute inputs or escape via `..` segments."
+action = "Resolve the joined path (`(Path(base) / user_input).resolve()`) and verify `resolved.is_relative_to(Path(base).resolve())` before accessing disk."
+
+[rule_docs.PY-AI-001]
+title = "Unpinned `trust_remote_code=True` Model Loading"
+cwe = "CWE-829"
+owasp = "OWASP LLM03:2025 Supply Chain"
+why = "Loading HuggingFace repositories with `trust_remote_code=True` executes arbitrary Python from the remote repo; without a 40-char commit SHA `revision`, an upstream compromise becomes instant RCE."
+action = "Avoid `trust_remote_code=True`, or pin `revision` to an immutable 40-character commit SHA after auditing the remote code."
+
+[rule_docs.PY-AI-002]
+title = "Unsafe Pickle / Model Deserialization"
+cwe = "CWE-502"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "`torch.load()` without `weights_only=True`, `pickle`, `joblib`, `dill`, and `cloudpickle` execute arbitrary code during deserialization of untrusted files."
+action = "Use `weights_only=True`, `safetensors`, or JSON/Parquet data formats instead of pickle-based loaders."
+
+[rule_docs.PY-DOS-001]
+title = "Regular Expression Denial of Service (ReDoS)"
+cwe = "CWE-1333"
+owasp = "OWASP A06:2021 Vulnerable & Outdated Components"
+why = "Nested or overlapping unbounded quantifiers cause exponential O(2^N) or polynomial O(N^2) backtracking on adversarial or malformed inputs, stalling worker threads or event loops."
+action = "Anchor patterns (`^` / `\\b`), use non-overlapping character classes or Python 3.11+ possessive quantifiers (`*+`, `++`), and bound input length."
+
+[rule_docs.JS-CRYPTO-001]
+title = "Broken Hash Algorithm in JS/TS (MD4 / MD5 / SHA-1)"
+cwe = "CWE-328"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "MD5 and SHA-1 are cryptographically broken and unsuitable for signatures, tokens, or password hashing."
+action = "Use `crypto.createHash('sha256')` for digests or `crypto.scrypt` / `argon2` for passwords."
+
+[rule_docs.JS-CRYPTO-002]
+title = "Fast Hash Applied to Password Material in JS/TS"
+cwe = "CWE-916"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Plain `sha256`/`sha512` hashes can be cracked rapidly offline on consumer GPUs."
+action = "Use `crypto.scrypt` / `argon2` / `bcrypt` with a unique per-user random salt."
+
+[rule_docs.JS-RAND-001]
+title = "Non-Cryptographic `Math.random()` Used for Security Material"
+cwe = "CWE-338"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "`Math.random()` uses a predictable PRNG whose internal state can be recovered to guess session tokens, OTPs, or reset links."
+action = "Generate security tokens and secrets with `crypto.randomBytes()` or `crypto.randomUUID()`."
+
+[rule_docs.JS-AUTH-004]
+title = "Timing-Unsafe Secret Comparison in JS/TS (`===`)"
+cwe = "CWE-208"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Standard string equality leaks secret bytes via response-time differences."
+action = "Compare digests and tokens using `crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b))` after checking equal byte lengths."
+
+[rule_docs.JS-AUTH-005]
+title = "JWT Verification Disabled or `alg: none` Allowed in JS/TS"
+cwe = "CWE-347"
+owasp = "OWASP A07:2021 Identification & Authentication Failures"
+why = "Using `jwt.decode()` for authorization or accepting `none` allows forged tokens."
+action = "Always verify tokens with `jwt.verify()` and an explicit `algorithms` allowlist."
+
+[rule_docs.JS-EXEC-001]
+title = "Unsafe Dynamic Code or Shell Command Execution in JS/TS"
+cwe = "CWE-78"
+owasp = "OWASP A03:2021 Injection"
+why = "`eval`, `new Function`, and `child_process.exec` invoke a JS compiler or shell interpreter, enabling command injection when inputs include untrusted data."
+action = "Replace `exec` with `execFile`/`spawn` passing an argument array (`shell: false`), and eliminate `eval`/`new Function`."
+
+[rule_docs.JS-XSS-001]
+title = "Unsafe HTML Injection Sink (`innerHTML` / `dangerouslySetInnerHTML`)"
+cwe = "CWE-79"
+owasp = "OWASP A03:2021 Injection"
+why = "Writing unescaped or untrusted strings to raw HTML sinks executes attacker-controlled JavaScript in user browsers."
+action = "Use `textContent` / safe DOM APIs, or sanitize HTML explicitly with DOMPurify before rendering."
+
+[rule_docs.JS-TLS-001]
+title = "TLS Certificate Validation Disabled in JS/TS"
+cwe = "CWE-295"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "`rejectUnauthorized: false` or `NODE_TLS_REJECT_UNAUTHORIZED=0` disables HTTPS identity verification, allowing trivial man-in-the-middle interception."
+action = "Keep TLS verification enabled and pass custom trusted CA certificates via the `ca` option or `NODE_EXTRA_CA_CERTS`."
+
+[rule_docs.JS-DOS-001]
+title = "Regular Expression Denial of Service (ReDoS) in JS/TS"
+cwe = "CWE-1333"
+owasp = "OWASP A06:2021 Vulnerable & Outdated Components"
+why = "JavaScript's single-threaded event loop freezes completely when a backtracking regex hits pathological input, causing full service denial of service."
+action = "Eliminate nested/overlapping unbounded quantifiers, anchor matches, or enforce strict input length caps."
+
+[rule_docs.JS-NET-001]
+title = "Credentialed Wildcard CORS in JS/TS"
+cwe = "CWE-942"
+owasp = "OWASP A05:2021 Security Misconfiguration"
+why = "Allowing `origin: '*'` with `credentials: true` permits cross-origin credentialed requests from untrusted sites."
+action = "Specify an explicit origin allowlist when credentials are enabled."
+
+[rule_docs.JS-CRED-001]
+title = "Hardcoded Secret Fallback in JS/TS"
+cwe = "CWE-798"
+owasp = "OWASP A07:2021 Identification & Authentication Failures"
+why = "Fallback secrets like `process.env.API_KEY || 'dev-key'` silently authenticate production deployments with a public string."
+action = "Fail closed when required environment secrets are unset."
+
+[rule_docs.JS-PATH-001]
+title = "Unguarded Path Join / Traversal in JS/TS"
+cwe = "CWE-22"
+owasp = "OWASP A01:2021 Broken Access Control"
+why = "`path.join(base, userInput)` or `path.resolve(base, userInput)` can escape `base` via `../` segments or absolute paths."
+action = "Resolve both paths and verify the target stays inside `base + path.sep` before reading or writing files."
+
+[rule_docs.JS-SUPPLY-001]
+title = "Missing JS/TS Dependency Lockfile"
+cwe = "CWE-829"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "Without a committed lockfile, installs silently pull mutable transitive versions that can introduce regressions or supply-chain compromises."
+action = "Commit `package-lock.json`, `pnpm-lock.yaml`, or `yarn.lock` and install with frozen/ci mode."
+
+[rule_docs.RS-UNSAFE-001]
+title = "Undocumented Rust `unsafe` Block (Missing `// SAFETY:` Invariant)"
+cwe = "CWE-787"
+owasp = "Rust Soundness & Memory Safety"
+why = "Rust's borrow checker cannot verify memory safety inside `unsafe` blocks. Without an adjacent `// SAFETY:` comment explaining the exact invariant upheld by surrounding code (e.g., bounds check, valid iterator, alignment), future refactors and AI coding agents can silently introduce undefined behavior."
+action = "Add a concise `// SAFETY:` comment above each `unsafe` block documenting the upheld invariant, and consider enabling `#![deny(clippy::undocumented_unsafe_blocks)]` crate-by-crate."
+
+[rule_docs.RS-EXEC-001]
+title = "Rust Shell Command Invocation (`sh -c` / `cmd /C`)"
+cwe = "CWE-78"
+owasp = "OWASP A03:2021 Injection"
+why = "Spawning a shell interpreter via `Command::new('sh').arg('-c')` interprets shell metacharacters and opens command-injection paths if any argument derives from untrusted input."
+action = "Invoke the target binary directly with `Command::new(bin).args([...])` without a shell wrapper."
+
+[rule_docs.RS-TLS-001]
+title = "TLS Certificate Verification Disabled in Rust"
+cwe = "CWE-295"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "`danger_accept_invalid_certs(true)` disables HTTPS certificate checks and exposes connections to man-in-the-middle attacks."
+action = "Remove `danger_accept_invalid_certs(true)` and configure custom root CAs via `add_root_certificate` if needed."
+
+[rule_docs.RS-CRYPTO-001]
+title = "Broken Hash Algorithm in Rust (MD4 / MD5 / SHA-1)"
+cwe = "CWE-328"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "MD4, MD5, and SHA-1 are collision-broken and unsafe for security integrity checks or authentication."
+action = "Use `sha2::Sha256` / `blake3` for integrity, or `argon2` / `scrypt` for passwords."
+
+[rule_docs.RS-CRYPTO-002]
+title = "Fast Hash Applied to Password Material in Rust"
+cwe = "CWE-916"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Fast hashes (`Sha256`, `Blake3`) offer no brute-force resistance for stored passwords."
+action = "Use the `argon2` or `scrypt` crate with a random salt."
+
+[rule_docs.RS-AUTH-004]
+title = "Timing-Unsafe Secret Comparison in Rust (`==`)"
+cwe = "CWE-208"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Comparing secrets or MACs with `==` leaks timing information about prefix matches."
+action = "Use `subtle::ConstantTimeEq` (`ct_eq`) for secret/digest comparisons."
+
+[rule_docs.RS-DOS-001]
+title = "Backtracking Regex ReDoS in Rust (`fancy-regex` / `pcre2`)"
+cwe = "CWE-1333"
+owasp = "OWASP A06:2021 Vulnerable & Outdated Components"
+why = "Unlike Rust's linear-time `regex` crate, `fancy-regex` and `pcre2` backtrack and can stall CPU threads on crafted inputs."
+action = "Prefer Rust's `regex::Regex` crate, or remove nested/overlapping unbounded quantifiers."
+
+[rule_docs.RS-SUPPLY-001]
+title = "Unpinned Rust Dependency or Missing `Cargo.lock`"
+cwe = "CWE-829"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "Unpinned git dependencies or missing lockfiles make builds non-reproducible and expose applications to silent upstream drift."
+action = "Pin git dependencies to an immutable `rev` commit SHA and commit `Cargo.lock` for binaries/applications."
+
+[posture_docs.POSTURE-ENV]
+title = "Keep `.env` Secrets Out of Git"
+why = "Untracked `.env` files are easily committed by accident (`git add -A`) unless explicitly ignored."
+fix = """Add `.env` and `.env.*` (except `.env.example`) to `.gitignore`:
+```gitignore
+.env
+.env.*
+!.env.example
+```"""
+
+[posture_docs.POSTURE-SECRETS]
+title = "Enable Automated Secret Scanning in Pre-Commit"
+why = "Without a commit-time secret scanner, API tokens and private keys reach git history before CI ever sees them."
+fix = """Add `gitleaks` pinned to a 40-char commit SHA in `.pre-commit-config.yaml`:
+```yaml
+- repo: https://github.com/gitleaks/gitleaks
+  rev: 2ca41cc1372d1e939a6a879f18cdc19fc1cac1ce  # v8.30.0
+  hooks:
+    - id: gitleaks
+```"""
+
+[posture_docs.POSTURE-SAST]
+title = "Enable Static Application Security Testing (SAST)"
+why = "Baseline linters catch syntax/style issues but miss security anti-patterns unless security rule sets or `ai-sec-gate` are enabled."
+fix = """Enable language security lints (`ruff` Bandit `S` for Python, `clippy` for Rust, `eslint` security for JS/TS, `gosec` for Go) or wire the `ai-sec-gate` pre-commit hook:
+```yaml
+- repo: https://github.com/rctruta/ai-sec-gate
+  rev: v0.9.0
+  hooks:
+    - id: ai-sec-gate
+```"""
+
+[posture_docs.POSTURE-CI-SHA]
+title = "Pin All GitHub Actions to Immutable 40-Char Commit SHAs"
+why = "Mutable version tags like `@v4` or `@main` can be silently retargeted if an upstream Action repository is compromised (supply-chain attack)."
+fix = """Pin every `uses:` reference in `.github/workflows/*.yml` to its full 40-char commit SHA with a version comment:
+```yaml
+- uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+```"""
+
+[posture_docs.POSTURE-DEP-AUDIT]
+title = "Add Automated Dependency CVE Auditing in CI"
+why = "Clean code still ships critical vulnerabilities when locked third-party dependencies acquire new CVEs over time."
+fix = """Run `ai-sec-gate` with `--with-deps-audit` (or `pip-audit` / `npm audit` / `cargo audit`) on PRs and a weekly schedule:
+```yaml
+- uses: rctruta/ai-sec-gate@<40-char-commit-sha>
+  with:
+    with-deps-audit: "true"
+    sarif-file: ai-sec-gate.sarif
+```"""

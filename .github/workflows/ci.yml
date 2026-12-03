@@ -29,6 +29,15 @@ jobs:
           git config core.hooksPath .githooks   # hooks do not clone
           .venv/bin/pytest
           .venv/bin/python -m ai_sec_gate check . --prove --with-deps-audit --min-level 4 --badge /tmp/sec-posture.json
+      - name: Self-test composite GitHub Action (action.yml + Step Summary + SARIF)
+        uses: ./
+        with:
+          path: "."
+          min-level: "3"
+          version: "local"
+          sarif-file: /tmp/self-test.sarif
+          report-file: /tmp/self-test-report.md
+          write-summary: "true"
       - name: Publish live security posture badge to badges branch
         if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
         run: |

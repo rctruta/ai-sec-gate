@@ -137,6 +137,11 @@ def _has_safety_comment(raw_lines: list[str], line_idx: int) -> bool:
             j -= 1
             steps += 1
             continue
+        # Allow rustfmt-wrapped statement headers directly preceding `unsafe { ... }` (e.g. `let x =\n    unsafe { ... };`).
+        if stripped.endswith(("=", "=>", "(", ",")) or stripped in ("return", "Some(", "Ok("):
+            j -= 1
+            steps += 1
+            continue
         break
     return False
 

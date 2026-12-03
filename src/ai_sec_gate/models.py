@@ -42,6 +42,7 @@ class Finding:
     line: int
     message: str
     remediation: str
+    snippet: str = ""
 
 
 @dataclass

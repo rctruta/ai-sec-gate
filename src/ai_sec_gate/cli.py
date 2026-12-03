@@ -9,6 +9,7 @@ import sys
 from ai_sec_gate import __version__
 from ai_sec_gate.models import MaturityLevel, SecurityReport
 from ai_sec_gate.remote import RemoteTargetError, acquire_remote_target, is_remote_target
+from ai_sec_gate.reporter import format_all_rules, format_markdown_report, format_rule_explanation
 from ai_sec_gate.runner import evaluate_repository
 
 
@@ -99,9 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_p.add_argument(
         "--format",
-        choices=("text", "json", "shields", "sarif"),
+        choices=("text", "json", "shields", "sarif", "markdown"),
         default="text",
-        help="Output format ('shields' emits Shields.io Endpoint v1 JSON; 'sarif' emits SARIF v2.1.0).",
+        help="Output format ('shields' emits Shields.io JSON; 'sarif' emits SARIF v2.1.0; 'markdown' emits an owner-ready audit report).",
     )
     check_p.add_argument(
         "--badge",
@@ -112,6 +113,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--sarif",
         metavar="FILE",
         help="Write a SARIF v2.1.0 report file for GitHub Code Scanning / Security tab ingestion.",
+    )
+    check_p.add_argument(
+        "--report",
+        metavar="FILE",
+        help="Write an owner-ready Markdown audit report (with code snippets, hotspots, and remediation steps) to FILE.",
+    )
+    check_p.add_argument(
+        "--max-snippets",
+        type=int,
+        default=5,
+        metavar="N",
+        help="Maximum code snippets per rule in Markdown reports (default: 5; 0 = unlimited).",
     )
     check_p.add_argument(
         "--min-level",
@@ -145,16 +158,51 @@ def build_parser() -> argparse.ArgumentParser:
     prove_p.add_argument("path", nargs="?", default=".", help="Target git repository path.")
     prove_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
 
+    explain_p = sub.add_parser("explain", help="Explain a security rule or posture check (impact, CWE/OWASP, and fix).")
+    explain_p.add_argument("rule_id", nargs="?", help="Rule or posture check ID (e.g. PY-CRYPTO-002, RS-UNSAFE-001, POSTURE-CI-SHA).")
+    explain_p.add_argument("--all", action="store_true", dest="show_all", help="List all documented rules and posture checks.")
+
     return parser
+
+
+def _write_sidecar_outputs(report: SecurityReport, args: argparse.Namespace) -> None:
+    if getattr(args, "badge", None):
+        badge_path = pathlib.Path(args.badge)
+        badge_path.parent.mkdir(parents=True, exist_ok=True)
+        badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
+    if getattr(args, "sarif", None):
+        sarif_path = pathlib.Path(args.sarif)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(report.to_sarif(__version__), indent=2) + "\n", encoding="utf-8")
+    if getattr(args, "report", None):
+        report_path = pathlib.Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        md = format_markdown_report(
+            report,
+            tool_version=__version__,
+            max_snippets_per_rule=getattr(args, "max_snippets", 5),
+        )
+        report_path.write_text(md, encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if not args_list or (args_list[0] not in ("check", "prove", "-h", "--help", "--version")):
+    if not args_list or (args_list[0] not in ("check", "prove", "explain", "-h", "--help", "--version")):
         args_list = ["check", *args_list]
 
     parser = build_parser()
     args = parser.parse_args(args_list)
+
+    if args.command == "explain":
+        if args.show_all or not args.rule_id:
+            print(format_all_rules())
+            return 0
+        explained = format_rule_explanation(args.rule_id)
+        if explained is None:
+            print(f"Error: unknown rule ID '{args.rule_id}'. Run 'ai-sec-gate explain --all' to list known rules.", file=sys.stderr)
+            return 2
+        print(explained)
+        return 0
 
     raw_target = args.path
     if is_remote_target(raw_target):
@@ -179,14 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         min_ok = int(report.level) >= args.min_level and len(report.findings) == 0
-        if args.badge:
-            badge_path = pathlib.Path(args.badge)
-            badge_path.parent.mkdir(parents=True, exist_ok=True)
-            badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
-        if args.sarif:
-            sarif_path = pathlib.Path(args.sarif)
-            sarif_path.parent.mkdir(parents=True, exist_ok=True)
-            sarif_path.write_text(json.dumps(report.to_sarif(__version__), indent=2) + "\n", encoding="utf-8")
+        _write_sidecar_outputs(report, args)
     else:
         target = pathlib.Path(raw_target)
         if not target.exists():
@@ -209,16 +250,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
             min_ok = int(report.level) >= args.min_level and len(report.findings) == 0 and probes_ok
-
-            if args.badge:
-                badge_path = pathlib.Path(args.badge)
-                badge_path.parent.mkdir(parents=True, exist_ok=True)
-                badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
-
-            if args.sarif:
-                sarif_path = pathlib.Path(args.sarif)
-                sarif_path.parent.mkdir(parents=True, exist_ok=True)
-                sarif_path.write_text(json.dumps(report.to_sarif(__version__), indent=2) + "\n", encoding="utf-8")
+            _write_sidecar_outputs(report, args)
 
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
@@ -226,6 +258,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report.to_shields_badge(), indent=2))
     elif args.format == "sarif":
         print(json.dumps(report.to_sarif(__version__), indent=2))
+    elif args.format == "markdown":
+        print(
+            format_markdown_report(
+                report,
+                tool_version=__version__,
+                max_snippets_per_rule=getattr(args, "max_snippets", 5),
+            )
+        )
     else:
         print(_format_text(report))
 

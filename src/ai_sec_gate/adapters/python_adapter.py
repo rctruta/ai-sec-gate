@@ -97,6 +97,9 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.path_vars: set[str] = set()
         self.wildcard_origin_vars: set[str] = set()
         self.safe_const_rel_paths: set[str] = set()
+        self.walk_list_vars: set[str] = set()
+        self.hash_module_aliases: set[str] = {"hashlib", "hashes"}
+        self.imported_hash_funcs: set[str] = set()
         self.compiled_re_methods: dict[str, set[str]] = {}
         self.current_assign_var: list[str | None] = []
         self.findings: list[Finding] = []
@@ -129,30 +132,36 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 self.torch_module_aliases.add(bound)
             elif alias.name in ("joblib", "cloudpickle", "dill"):
                 self.unsafe_pickle_modules.add(bound)
+            elif (
+                alias.name in ("hashlib", "Crypto.Hash", "Cryptodome.Hash", "cryptography.hazmat.primitives.hashes")
+                or alias.name.endswith((".hashes", ".Hash"))
+            ):
+                self.hash_module_aliases.add(bound.split(".")[-1])
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if node.module == "re":
+        mod = node.module or ""
+        if mod == "re":
             for alias in node.names:
                 if alias.name in RE_CALL_NAMES:
                     self.re_direct_funcs[alias.asname or alias.name] = alias.name
-        elif node.module in ("jwt", "jose.jwt"):
+        elif mod in ("jwt", "jose.jwt"):
             for alias in node.names:
                 if alias.name == "decode":
                     self.jwt_decode_funcs.add(alias.asname or "decode")
-        elif node.module == "torch":
+        elif mod == "torch":
             for alias in node.names:
                 if alias.name == "load":
                     self.torch_load_funcs.add(alias.asname or "load")
-        elif node.module in ("joblib", "cloudpickle", "dill"):
+        elif mod in ("joblib", "cloudpickle", "dill"):
             for alias in node.names:
                 if alias.name in ("load", "loads"):
                     self.unsafe_pickle_funcs.add(alias.asname or alias.name)
-        elif node.module in ("os.path", "posixpath"):
+        elif mod in ("os.path", "posixpath"):
             for alias in node.names:
                 if alias.name == "join":
                     self.os_path_join_funcs.add(alias.asname or "join")
-        elif node.module == "os":
+        elif mod == "os":
             for alias in node.names:
                 if alias.name == "getenv":
                     self.os_getenv_funcs.add(alias.asname or "getenv")
@@ -160,10 +169,21 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     self.os_environ_aliases.add(alias.asname or "environ")
                 elif alias.name == "path":
                     self.os_path_aliases.add(alias.asname or "path")
-        elif node.module == "pathlib":
+        elif mod == "pathlib":
             for alias in node.names:
                 if alias.name in ("Path", "PurePath", "PosixPath", "WindowsPath"):
                     self.pathlib_classes.add(alias.asname or alias.name)
+        elif (
+            mod in ("hashlib", "Crypto.Hash", "Cryptodome.Hash", "cryptography.hazmat.primitives.hashes")
+            or mod.endswith((".hashes", ".Hash"))
+        ):
+            for alias in node.names:
+                if alias.name.lower() in self.fast_hashes or alias.name.lower() in self.broken_hashes:
+                    self.imported_hash_funcs.add(alias.asname or alias.name)
+        elif mod in ("cryptography.hazmat.primitives", "Crypto", "Cryptodome"):
+            for alias in node.names:
+                if alias.name in ("hashes", "Hash"):
+                    self.hash_module_aliases.add(alias.asname or alias.name)
         self.generic_visit(node)
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -279,6 +299,56 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.current_assign_var.append(assigned_var)
         self.generic_visit(node)
         self.current_assign_var.pop()
+
+    def visit_For(self, node: ast.For) -> None:
+        added_walk_lists: list[str] = []
+        added_safe_paths: list[str] = []
+
+        # `for root, dirs, files in os.walk(base):` -> `dirs` and `files` contain local entry names.
+        is_os_walk = (
+            isinstance(node.iter, ast.Call)
+            and (
+                (
+                    isinstance(node.iter.func, ast.Attribute)
+                    and node.iter.func.attr == "walk"
+                    and isinstance(node.iter.func.value, ast.Name)
+                    and node.iter.func.value.id in self.os_module_aliases
+                )
+                or (isinstance(node.iter.func, ast.Name) and node.iter.func.id == "walk")
+            )
+        )
+        if is_os_walk and isinstance(node.target, (ast.Tuple, ast.List)) and len(node.target.elts) == 3:
+            for elt in node.target.elts[1:]:
+                if isinstance(elt, ast.Name) and elt.id != "_" and elt.id not in self.walk_list_vars:
+                    self.walk_list_vars.add(elt.id)
+                    added_walk_lists.append(elt.id)
+
+        # `for filename in files:` (from os.walk) or `for filename in os.listdir(base):`
+        is_os_listdir = (
+            isinstance(node.iter, ast.Call)
+            and (
+                (
+                    isinstance(node.iter.func, ast.Attribute)
+                    and node.iter.func.attr == "listdir"
+                    and isinstance(node.iter.func.value, ast.Name)
+                    and node.iter.func.value.id in self.os_module_aliases
+                )
+                or (isinstance(node.iter.func, ast.Name) and node.iter.func.id == "listdir")
+            )
+        )
+        is_walk_list_iter = isinstance(node.iter, ast.Name) and node.iter.id in self.walk_list_vars
+        if (is_os_listdir or is_walk_list_iter) and isinstance(node.target, ast.Name):
+            if node.target.id != "_" and node.target.id not in self.safe_const_rel_paths:
+                self.safe_const_rel_paths.add(node.target.id)
+                added_safe_paths.append(node.target.id)
+
+        try:
+            self.generic_visit(node)
+        finally:
+            for var in added_safe_paths:
+                self.safe_const_rel_paths.discard(var)
+            for var in added_walk_lists:
+                self.walk_list_vars.discard(var)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
         if not self.is_test_file and isinstance(node.op, ast.Div) and self._is_pathlib_expr(node.left):
@@ -719,15 +789,31 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 )
             )
 
+    def _is_hash_receiver(self, expr: ast.expr) -> bool:
+        recv = ""
+        if isinstance(expr, ast.Name):
+            recv = expr.id
+        elif isinstance(expr, ast.Attribute):
+            recv = expr.attr
+        if not recv:
+            return False
+        recv_low = recv.lower()
+        return recv in self.hash_module_aliases or "hash" in recv_low or "crypto" in recv_low
+
     def _resolve_hash_call(self, node: ast.Call) -> str | None:
-        # Matches hashlib.sha256(...), sha256(...), or hashlib.new("sha256", ...) / hashlib.new(name="md5")
+        # Matches hashlib.sha256(...), hashes.MD5(), sha256(...), or hashlib.new("md5", ...)
+        # Avoids flagging uppercase AST constructors like `exp.MD5(...)` on non-crypto receivers.
         if isinstance(node.func, ast.Attribute):
-            attr = node.func.attr.lower()
+            raw_attr = node.func.attr
+            attr = raw_attr.lower()
             if isinstance(node.func.value, ast.Name) and node.func.value.id == "hmac":
                 return None
+            is_hash_recv = self._is_hash_receiver(node.func.value)
             if attr in self.fast_hashes:
-                return attr
-            if attr == "new":
+                if raw_attr.islower() or is_hash_recv:
+                    return attr
+                return None
+            if attr == "new" and is_hash_recv:
                 alg_expr: ast.expr | None = node.args[0] if node.args else None
                 if alg_expr is None:
                     for kw in node.keywords:
@@ -739,9 +825,11 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     if alg in self.fast_hashes or alg in self.broken_hashes:
                         return alg
         elif isinstance(node.func, ast.Name):
-            name = node.func.id.lower()
+            raw_name = node.func.id
+            name = raw_name.lower()
             if name in self.fast_hashes:
-                return name
+                if raw_name.islower() or raw_name in self.imported_hash_funcs:
+                    return name
         return None
 
     def _check_hash_call(self, node: ast.Call, alg: str) -> None:
