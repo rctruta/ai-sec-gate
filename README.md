@@ -10,7 +10,7 @@
 
 Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helper library, and active hook prover for repositories written with AI coding agents.
 
-General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken primitives like `md5` or `eval`, yet miss AI-era failure modes: invisible Unicode prompt-injection tags in `AGENTS.md` / `.cursorrules`, unpinned MCP server runners (`npx -y`), plain `sha256` on user passwords, catastrophic ReDoS regexes (`CWE-1333`), JWT/CORS verification bypasses, unpinned `trust_remote_code=True` model loads, `os.path.join` traversal traps, and undocumented Rust `unsafe` blocks. `ai-sec-gate` pairs semantic source and AI-surface checks across Python, JS/TS, and Rust with repository posture verification and isolated red-team hook probes.
+General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken primitives like `md5` or `eval`, yet miss AI-era failure modes: invisible Unicode prompt-injection tags in `AGENTS.md` / `.cursorrules`, unpinned MCP server runners (`npx -y`), plain `sha256` on user passwords, catastrophic ReDoS regexes (`CWE-1333`), JWT/CORS verification bypasses, unpinned `trust_remote_code=True` model loads, `os.path.join` traversal traps, and undocumented Rust `unsafe` blocks. `ai-sec-gate` pairs semantic source and AI-surface checks across Python, JS/TS, Rust, and Go (covering OWASP Top 10 2021 + OWASP LLM Top 10 2025) with repository posture verification and isolated red-team hook probes.
 
 ## Quickstart (Run Anywhere with `uvx` — No Install Required)
 
@@ -57,7 +57,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.9.0  # or 40-char commit SHA
+    rev: v1.0.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -70,17 +70,19 @@ Drop `ai-sec-gate` into any GitHub Actions workflow in one step, optionally uplo
 
 ```yaml
 - name: Run ai-sec-gate
-  uses: rctruta/ai-sec-gate@<40-char-commit-sha>
+  uses: rctruta/ai-sec-gate@fcc60cfca2dacfff6f163dc5638dffff81e8b3ba # v0.9.0 (or pin latest v1.0.0 SHA below)
   with:
     min-level: "3"            # set to "4" with prove: "true" and with-deps-audit: "true"
     sarif-file: ai-sec-gate.sarif
 
 - name: Upload SARIF to GitHub Code Scanning
   if: always()
-  uses: github/codeql-action/upload-sarif@<40-char-commit-sha>
+  uses: github/codeql-action/upload-sarif@281020e373a1378352a9be2b78a47521d23c1071 # v3
   with:
     sarif_file: ai-sec-gate.sarif
 ```
+
+> Resolve the latest release SHA anytime via `git ls-remote https://github.com/rctruta/ai-sec-gate refs/tags/v1.0.0`.
 
 ### 3. CI Level-4 verification & live Shields badge via `uvx`
 
@@ -90,7 +92,7 @@ uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
   --badge /tmp/sec-posture.json --sarif /tmp/ai-sec-gate.sarif
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.9.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v1.0.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 4. Developing `ai-sec-gate` from Source
@@ -163,7 +165,8 @@ Declarative defaults live in `src/ai_sec_gate/rules.toml` and can be overridden 
 | `PY-CRYPTO-002` | Python | Fast hash (`sha256`, `sha512`, `blake2b`, etc.) applied to password material instead of `scrypt` / `bcrypt` / `argon2`. |
 | `PY-CRYPTO-003` | Python | Toy character-shift / XOR cipher (`caesar`, `rot13`, modular `ord()`) on secret or cipher functions. |
 | `PY-AUTH-004` / `PY-AUTH-005` / `PY-CRED-001` | Python | Timing-unsafe `==` on digests/tokens, disabled JWT signature verification (`verify_signature=False` / `algorithms=['none']`), hardcoded secret fallbacks in `os.getenv`/`os.environ.get`, and positional literal credentials. |
-| `PY-NET-001` / `PY-PATH-001` | Python | Credentialed wildcard CORS (`allow_origins=['*']` + `allow_credentials=True`) and unguarded `os.path.join()` on untrusted path inputs. |
+| `PY-NET-001` / `PY-PATH-001` / `PY-SSRF-001` | Python | Credentialed wildcard CORS, unguarded `os.path.join()` / `Path / untrusted` traversal, and unvalidated dynamic outbound URLs (OWASP A01 / A10 SSRF). |
+| `PY-EXEC-001` / `PY-SQL-001` / `PY-TLS-001` / `PY-DESER-001` | Python | Native AST checks for `eval()`/`exec()`/`os.system()`/`shell=True`, dynamic SQL formatting, `verify=False`/unverified SSL, and unsafe `yaml.load()` (OWASP A03 / A05 / A08). |
 | `PY-AI-001` / `PY-AI-002` | Python | Unpinned HuggingFace `trust_remote_code=True` (missing 40-char `revision` SHA) and `torch.load()` without `weights_only=True`. |
 | `PY-DOS-001` | Python | Catastrophic ReDoS regex backtracking (`CWE-1333`: nested or overlapping unbounded quantifiers in `re.*`). |
 | `RUFF-S*` / `PY-DEP-*` | Python | Delegates general SAST to `ruff check --select S` (skipped automatically when `ruff-check` + `S` is already in `pre-commit`) and `pip-audit` (`--with-deps-audit`). |
@@ -174,6 +177,36 @@ Declarative defaults live in `src/ai_sec_gate/rules.toml` and can be overridden 
 | `RS-SUPPLY-001` / `RS-DEP-*` | Rust | Checks workspace `Cargo.toml` manifests for `*` versions or unpinned `git` deps (missing `rev`) and integrates `cargo audit`. |
 | `RS-UNSAFE-001` / `RS-CLIPPY-*` | Rust | Requires preceding `// SAFETY:` comments on production `unsafe` blocks and `unsafe impl`s and integrates `cargo clippy` (`--with-clippy`). |
 | `RS-CRYPTO-001` / `RS-CRYPTO-002` / `RS-AUTH-004` / `RS-DOS-001` | Rust | Catches MD5/SHA-1 calls, fast SHA-2/BLAKE hashes on passwords, non-constant-time `==`, and ReDoS in backtracking `fancy_regex`/`pcre2` crates (exempting linear-time `regex::Regex`). |
+| `GO-CRYPTO-001` / `GO-TLS-001` / `GO-EXEC-001` / `GO-SQL-001` / `GO-PATH-001` / `GO-AUTH-004` / `GO-CRED-001` / `GO-DEP-001` | Go | Catches `crypto/md5` & `crypto/sha1`, `InsecureSkipVerify: true`, `exec.Command("sh", "-c", dynamic)`, `fmt.Sprintf`/`+` SQLi, unguarded `filepath.Join`, timing-unsafe `==`, `os.Getenv` secret fallbacks, and integrates `govulncheck` (`--with-deps-audit`). |
+
+## Baselines, Inline Suppressions, & `.ai-sec-gate.toml`
+
+Adopt `ai-sec-gate` incrementally on legacy codebases without drowning in pre-existing findings:
+
+```bash
+# Snapshot existing findings into a content-fingerprinted baseline (survives line shifts)
+uvx ai-sec-gate check . --write-baseline .ai-sec-gate-baseline.json
+
+# Fail CI only on NEW findings not present in the baseline
+uvx ai-sec-gate check . --baseline .ai-sec-gate-baseline.json
+```
+
+Inline suppressions require explicit rule IDs (never blind wildcards) on the flagged line or a dedicated comment line directly above it:
+
+```python
+PATTERN = re.compile(r"...")  # ai-sec-gate: ignore[PY-DOS-001] input length bounded to 128 chars
+```
+
+Repository-level defaults can live in `.ai-sec-gate.toml` (or `[tool.ai_sec_gate]` in `pyproject.toml`):
+
+```toml
+[scan]
+exclude = ["legacy/**", "generated/"]
+disable_rules = []
+baseline = ".ai-sec-gate-baseline.json"
+min_level = 3
+max_snippets = 5
+```
 
 ## Repository Scaffolding
 

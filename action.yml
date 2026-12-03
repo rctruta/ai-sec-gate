@@ -43,12 +43,16 @@ inputs:
     description: Optional output path for an owner-ready Markdown security audit report.
     required: false
     default: ""
+  baseline:
+    description: Optional JSON baseline file of accepted legacy findings (only new regressions fail CI).
+    required: false
+    default: ""
   write-summary:
     description: Append the Markdown security report to GitHub Actions Step Summary (true/false).
     required: false
     default: "true"
   version:
-    description: Optional PyPI version pin for ai-sec-gate (e.g. 0.9.0). Use 'local' to run from the action checkout.
+    description: Optional PyPI version pin for ai-sec-gate (e.g. 1.0.0). Use 'local' to run from the action checkout.
     required: false
     default: ""
 
@@ -86,6 +90,7 @@ runs:
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_BADGE_FILE: ${{ inputs.badge-file }}
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
         INPUT_VERSION: ${{ inputs.version }}
       run: |
@@ -112,6 +117,7 @@ runs:
         [ "$INPUT_NO_EXTERNAL_SAST" = "true" ] && args+=(--no-external-sast)
         [ -n "$INPUT_SARIF_FILE" ] && args+=(--sarif "$INPUT_SARIF_FILE")
         [ -n "$INPUT_BADGE_FILE" ] && args+=(--badge "$INPUT_BADGE_FILE")
+        [ -n "$INPUT_BASELINE" ] && args+=(--baseline "$INPUT_BASELINE")
         [ -n "$effective_report" ] && args+=(--report "$effective_report")
 
         set +e

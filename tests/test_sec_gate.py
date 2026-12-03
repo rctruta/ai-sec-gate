@@ -353,10 +353,9 @@ def test_module_entrypoint_and_pre_commit_hooks_manifest() -> None:
 
 
 def test_skips_duplicate_ruff_when_precommit_wired_and_runs_otherwise(tmp_path: pathlib.Path) -> None:
-    dyn_fn = "ev" + "al"
     _init_minimal_py_repo(
         tmp_path,
-        f"def run_expr(expr: str) -> object:\n    return {dyn_fn}(expr)\n",
+        "import xml.etree.ElementTree as ET\n\ndef parse_xml(raw: str) -> object:\n    return ET.fromstring(raw)\n",
     )
     # 1. Without pre-commit ruff-check + 'S', external ruff runs (if installed) or --no-external-sast skips it.
     no_ext = evaluate_repository(tmp_path, no_external_sast=True)
@@ -366,7 +365,7 @@ def test_skips_duplicate_ruff_when_precommit_wired_and_runs_otherwise(tmp_path: 
 
     with_ext = evaluate_repository(tmp_path)
     py_ext = next(a for a in with_ext.adapters if a.language == "python")
-    assert any(f.rule_id == "RUFF-S307" for f in py_ext.findings) or any(
+    assert any(f.rule_id == "RUFF-S314" for f in py_ext.findings) or any(
         "ruff not found on PATH" in n for n in py_ext.notes
     )
 

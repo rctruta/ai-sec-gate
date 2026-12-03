@@ -6,6 +6,7 @@ import pathlib
 import re
 
 from ai_sec_gate.adapters import get_adapters
+from ai_sec_gate.baseline import apply_filters_and_suppressions, write_baseline_file
 from ai_sec_gate.config import load_config
 from ai_sec_gate.models import (
     AdapterResult,
@@ -18,7 +19,7 @@ from ai_sec_gate.models import (
 from ai_sec_gate.posture import evaluate_posture
 from ai_sec_gate.prover import run_active_probes
 
-SECRET_SNIPPET_RULES = frozenset({"MCP-SECRET-001", "PY-CRED-001", "JS-CRED-001"})
+SECRET_SNIPPET_RULES = frozenset({"MCP-SECRET-001", "PY-CRED-001", "JS-CRED-001", "GO-CRED-001"})
 _QUOTED_LIT_RE = re.compile(r"""(['"])([^'"\n]{6,})\1""")
 
 
@@ -112,6 +113,8 @@ def evaluate_repository(
     with_clippy: bool = False,
     no_external_sast: bool = False,
     run_probes: bool = False,
+    baseline_path: pathlib.Path | None = None,
+    write_baseline_path: pathlib.Path | None = None,
 ) -> SecurityReport:
     root = target.resolve()
     cfg = load_config(root)
@@ -131,6 +134,15 @@ def evaluate_repository(
                 )
             )
 
+    suppressed_count, pre_baseline_findings = apply_filters_and_suppressions(
+        root,
+        adapter_results,
+        cfg,
+        baseline_path=baseline_path,
+    )
+    if write_baseline_path is not None:
+        write_baseline_file(write_baseline_path, root, pre_baseline_findings)
+
     _enrich_snippets(root, adapter_results)
     probes = run_active_probes(root, cfg) if run_probes else []
 
@@ -145,4 +157,5 @@ def evaluate_repository(
         posture=posture,
         adapters=adapter_results,
         probes=probes,
+        suppressed_count=suppressed_count,
     )

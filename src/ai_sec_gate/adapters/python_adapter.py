@@ -25,6 +25,38 @@ RE_CALL_NAMES = frozenset({"compile", "search", "match", "fullmatch", "sub", "su
 RE_ANCHORED_CALL_NAMES = frozenset({"match", "fullmatch"})
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 PATH_GUARD_ATTRS = frozenset({"is_relative_to", "commonpath", "basename"})
+SSRF_GUARD_ATTRS = frozenset(
+    {
+        "urlparse",
+        "urlsplit",
+        "ipaddress",
+        "ip_address",
+        "is_private",
+        "is_loopback",
+        "allowed_hosts",
+        "allowlist",
+        "validate_url",
+        "_validate_download_url",
+        "is_safe_url",
+    }
+)
+UNTRUSTED_URL_KEYWORDS = (
+    "url",
+    "uri",
+    "endpoint",
+    "webhook",
+    "callback",
+    "redirect",
+    "host",
+)
+SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+HTTP_CLIENT_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options", "request"})
+HTTP_TLS_METHODS = HTTP_CLIENT_METHODS | frozenset({"Client", "AsyncClient"})
+SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
+PY_SQL_VERB_RE = re.compile(
+    r"\b(?:SELECT\s++.{1,120}?\bFROM\b|INSERT\s++INTO\b|UPDATE\s++[A-Za-z0-9_.\"`]+\s++SET\b|DELETE\s++FROM\b|DROP\s++TABLE\b|ALTER\s++TABLE\b)",
+    re.IGNORECASE | re.DOTALL,
+)
 TEST_FIXTURE_RUFF_CODES = frozenset({"S105", "S106", "S107", "S108"})
 BENIGN_S105_LITERALS = frozenset({"PASS", "PASSED", "FAIL", "FAILED", "SKIP", "SKIPPED", "OK", "NONE", "UNKNOWN"})
 BENIGN_S106_KWARGS = frozenset({"token_type", "token_endpoint_auth_method", "grant_type"})
@@ -79,7 +111,12 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.fn_scope_names: list[set[str]] = []
         self.fn_names: list[str] = []
         self.fn_has_path_guard: list[bool] = []
+        self.fn_has_ssrf_guard: list[bool] = []
         self.assign_targets: list[set[str]] = []
+        self.subprocess_aliases: set[str] = {"subprocess"}
+        self.yaml_aliases: set[str] = {"yaml"}
+        self.http_client_aliases: set[str] = {"requests", "httpx"}
+        self.urlopen_funcs: set[str] = {"urlopen"}
         self.re_module_aliases: set[str] = set()
         self.re_direct_funcs: dict[str, str] = {}
         self.jwt_module_aliases: set[str] = {"jwt", "pyjwt"}
@@ -97,6 +134,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.path_vars: set[str] = set()
         self.wildcard_origin_vars: set[str] = set()
         self.safe_const_rel_paths: set[str] = set()
+        self.safe_const_urls: set[str] = set()
         self.walk_list_vars: set[str] = set()
         self.hash_module_aliases: set[str] = {"hashlib", "hashes"}
         self.imported_hash_funcs: set[str] = set()
@@ -132,6 +170,12 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 self.torch_module_aliases.add(bound)
             elif alias.name in ("joblib", "cloudpickle", "dill"):
                 self.unsafe_pickle_modules.add(bound)
+            elif alias.name == "subprocess":
+                self.subprocess_aliases.add(bound)
+            elif alias.name == "yaml":
+                self.yaml_aliases.add(bound)
+            elif alias.name in ("requests", "httpx"):
+                self.http_client_aliases.add(bound)
             elif (
                 alias.name in ("hashlib", "Crypto.Hash", "Cryptodome.Hash", "cryptography.hazmat.primitives.hashes")
                 or alias.name.endswith((".hashes", ".Hash"))
@@ -194,9 +238,15 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             or (isinstance(ch, ast.Name) and ch.id in PATH_GUARD_ATTRS)
             for ch in ast.walk(node)
         )
+        has_ssrf_guard = any(
+            (isinstance(ch, ast.Attribute) and ch.attr in SSRF_GUARD_ATTRS)
+            or (isinstance(ch, ast.Name) and ch.id in SSRF_GUARD_ATTRS)
+            for ch in ast.walk(node)
+        )
         self.fn_scope_names.append(arg_names)
         self.fn_names.append(node.name.lower())
         self.fn_has_path_guard.append(has_guard)
+        self.fn_has_ssrf_guard.append(has_ssrf_guard)
 
         if not self.is_test_file and self._looks_like_toy_cipher(node, arg_names):
             self.findings.append(
@@ -215,6 +265,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.fn_scope_names.pop()
         self.fn_names.pop()
         self.fn_has_path_guard.pop()
+        self.fn_has_ssrf_guard.pop()
 
     visit_FunctionDef = _visit_fn
     visit_AsyncFunctionDef = _visit_fn
@@ -265,6 +316,10 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for t in node.targets:
                 if isinstance(t, ast.Name):
                     self.safe_const_rel_paths.add(t.id)
+        if self._is_fixed_host_url_expr(node.value):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    self.safe_const_urls.add(t.id)
         if self._is_pathlib_expr(node.value):
             for t in node.targets:
                 if isinstance(t, ast.Name):
@@ -409,7 +464,216 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             self._check_os_path_join(node)
             self._check_credential_fallbacks(node)
             self._check_weak_kdf_iterations(node)
+            self._check_owasp_injection_tls_deser_ssrf(node)
         self.generic_visit(node)
+
+    @staticmethod
+    def _is_fixed_host_url_expr(expr: ast.AST) -> bool:
+        """Return True if expr is a constant URL or f-string with a hardcoded scheme://host/ prefix."""
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return True
+        if isinstance(expr, ast.JoinedStr) and expr.values:
+            first = expr.values[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                s = first.value.strip().lower()
+                if s.startswith(("https://", "http://")):
+                    rest = s.split("://", 1)[1]
+                    if "/" in rest and rest.split("/", 1)[0]:
+                        return True
+        return False
+
+    @staticmethod
+    def _string_fragments(expr: ast.AST) -> str:
+        parts: list[str] = []
+        for ch in ast.walk(expr):
+            if isinstance(ch, ast.Constant) and isinstance(ch.value, str):
+                parts.append(ch.value)
+        return " ".join(parts)
+
+    def _check_owasp_injection_tls_deser_ssrf(self, node: ast.Call) -> None:
+        # 1. PY-EXEC-001: eval()/exec(), os.system()/os.popen(), subprocess.*(..., shell=True) with dynamic input
+        if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+            if node.args and not isinstance(node.args[0], ast.Constant):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-001",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"Dynamic code execution via `{node.func.id}()` (CWE-95 / OWASP A03 Injection).",
+                        remediation="Use `ast.literal_eval()` for safe literal parsing or explicit dispatch tables instead of `eval()`/`exec()`.",
+                    )
+                )
+                return
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self.os_module_aliases
+            and node.func.attr in ("system", "popen")
+            and node.args
+            and not isinstance(node.args[0], ast.Constant)
+        ):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-EXEC-001",
+                    severity="CRITICAL",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"Dynamic shell command execution via `os.{node.func.attr}()` (CWE-78 command injection).",
+                    remediation="Use `subprocess.run([...], shell=False)` with an explicit argument list instead of shell strings.",
+                )
+            )
+            return
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self.subprocess_aliases
+            and node.func.attr in SUBPROCESS_CALL_NAMES
+            and any(kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords)
+            and node.args
+            and not isinstance(node.args[0], ast.Constant)
+        ):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-EXEC-001",
+                    severity="CRITICAL",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"`subprocess.{node.func.attr}(..., shell=True)` invoked with dynamic command (CWE-78 command injection).",
+                    remediation="Pass an explicit argv list with `shell=False` (the default) to prevent shell metacharacter injection.",
+                )
+            )
+            return
+
+        # 2. PY-SQL-001: dynamic SQL formatting in .execute()/.executemany()/.raw()
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("execute", "executemany", "raw")
+            and node.args
+        ):
+            q = node.args[0]
+            is_dynamic_str = (
+                isinstance(q, ast.JoinedStr)
+                or (isinstance(q, ast.BinOp) and isinstance(q.op, (ast.Add, ast.Mod)))
+                or (isinstance(q, ast.Call) and isinstance(q.func, ast.Attribute) and q.func.attr == "format")
+            )
+            if is_dynamic_str and PY_SQL_VERB_RE.search(self._string_fragments(q)):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-SQL-001",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"Dynamic SQL query passed to `.{node.func.attr}()` via string interpolation/concatenation (CWE-89 SQL injection).",
+                        remediation="Use parameterized queries (e.g. `cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))`).",
+                    )
+                )
+                return
+
+        # 3. PY-TLS-001: TLS verification disabled (verify=False or ssl._create_unverified_context)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_create_unverified_context"
+        ):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-TLS-001",
+                    severity="CRITICAL",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message="Unverified SSL context created via `_create_unverified_context()` (CWE-295).",
+                    remediation="Use `ssl.create_default_context()` with system or pinned CA certificates.",
+                )
+            )
+            return
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in HTTP_TLS_METHODS
+            and any(kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in node.keywords)
+        ):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-TLS-001",
+                    severity="CRITICAL",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"TLS certificate verification disabled (`verify=False`) in `.{node.func.attr}()` (CWE-295).",
+                    remediation="Remove `verify=False` or pass a trusted CA bundle path to `verify=`.",
+                )
+            )
+            return
+
+        # 4. PY-DESER-001: unsafe yaml.load() / yaml.unsafe_load()
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self.yaml_aliases
+            and node.func.attr in ("load", "unsafe_load")
+        ):
+            if node.func.attr == "unsafe_load":
+                unsafe_yaml = True
+            else:
+                loader_expr = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+                if loader_expr is None and len(node.args) >= 2:
+                    loader_expr = node.args[1]
+                loader_name = (
+                    loader_expr.attr
+                    if isinstance(loader_expr, ast.Attribute)
+                    else (loader_expr.id if isinstance(loader_expr, ast.Name) else "")
+                )
+                unsafe_yaml = loader_name not in SAFE_YAML_LOADERS
+            if unsafe_yaml:
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-DESER-001",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"Unsafe YAML deserialization via `yaml.{node.func.attr}()` allows arbitrary Python object execution (CWE-502).",
+                        remediation="Use `yaml.safe_load()` or `yaml.load(data, Loader=yaml.SafeLoader)`.",
+                    )
+                )
+                return
+
+        # 5. PY-SSRF-001: unvalidated user URL passed to HTTP client without allowlist / urlparse / ipaddress guard
+        if not (self.fn_has_ssrf_guard and self.fn_has_ssrf_guard[-1]):
+            is_http_req = (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.http_client_aliases
+                and node.func.attr in HTTP_CLIENT_METHODS
+            )
+            is_urlopen = (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "urlopen")
+                or (isinstance(node.func, ast.Name) and node.func.id in self.urlopen_funcs)
+            )
+            if (is_http_req or is_urlopen) and node.args:
+                url_arg = node.args[0]
+                is_safe_url = (
+                    self._is_fixed_host_url_expr(url_arg)
+                    or (isinstance(url_arg, ast.Name) and url_arg.id in self.safe_const_urls)
+                )
+                if not is_safe_url:
+                    url_idents = _names_in_node(url_arg)
+                    if url_idents and _matches_any(url_idents, list(UNTRUSTED_URL_KEYWORDS)):
+                        self.findings.append(
+                            Finding(
+                                rule_id="PY-SSRF-001",
+                                severity="HIGH",
+                                language="python",
+                                path=self.rel_path,
+                                line=node.lineno,
+                                message="Outbound HTTP request uses unvalidated dynamic URL without host allowlist or private-IP check (CWE-918 SSRF).",
+                                remediation="Parse with `urllib.parse.urlparse()`, restrict scheme to `https`, check host against an allowlist, and block private/loopback IPs via `ipaddress`.",
+                            )
+                        )
 
     def _is_env_lookup_for_secret(self, node: ast.AST) -> str | None:
         """Return secret env var name if `node` is `os.getenv(KEY)` / `os.environ.get(KEY)`."""
@@ -917,7 +1181,6 @@ class _SecurityASTVisitor(ast.NodeVisitor):
 
 
 PRECOMMIT_RUFF_RE = re.compile(r"^[ \t]*+-[ \t]*+id:[ \t]*+ruff(?:-check)?\b", re.MULTILINE)
-SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
 
 
 def _base_class_name(expr: ast.expr) -> str | None:
