@@ -1,5 +1,5 @@
 name: ai-sec-gate
-description: Verify repository security posture, semantic crypto/auth/AI-surface invariants, dependency CVEs, and active git hooks with SARIF and Shields badge output.
+description: Verify repo security posture, semantic crypto/AI-surface invariants, CVEs, and git hooks with SARIF & badges.
 author: Ramona C. Truta
 
 branding:
