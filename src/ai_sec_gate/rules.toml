@@ -224,6 +224,12 @@ max_download_bytes = 104857600
 clone_timeout_seconds = 90
 http_timeout_seconds = 30
 
+[context]
+# Non-runtime tooling/docs directories where availability/SSRF findings carry lower direct exploitability
+# than production runtime/API surfaces. Never downgrades secrets, Trojan Source Unicode, or RCE/injection.
+tooling_dirs = ["docs", "doc", "documentation", "dev", "scripts", "script", "tools", "hack", "ci"]
+downgrade_rules = ["PY-DOS-001", "JS-DOS-001", "RS-DOS-001", "PY-SSRF-001"]
+
 # Rule knowledge base for owner-ready Markdown reports and `ai-sec-gate explain`.
 [rule_docs.SEC-UNICODE-001]
 title = "Invisible Unicode or Trojan Source Control Characters"

@@ -37,6 +37,16 @@ uvx ai-sec-gate explain --all
 
 > Remote targets (`https://...`, `github:...`, `pypi:...`) are scanned statically in an isolated temporary directory with git hooks and symlinks disabled; `--prove` is refused on remote targets so untrusted repository hooks are never executed.
 
+## Caught in the Wild
+
+Real issues surfaced by `ai-sec-gate` during public open-source audits (only responsibly disclosed PRs and public fixes are listed):
+
+| Repository | Rule / CWE | Surface | Issue & Impact | Upstream PR |
+| --- | --- | --- | --- | --- |
+| [**apache/datafusion**](https://github.com/apache/datafusion) | `PY-DOS-001` (`CWE-1333`) | `docs/` (tooling · `LOW`) | Overlapping `\s*(.*?)` under `re.DOTALL` in `docs/rustdoc_trim.py` caused $O(N^2)$ backtracking on unclosed code fences (`1,733 ms → 0.16 ms` on 15 KB input) and falsely matched info strings like ```` ```rustfmt ```` | [#28008](https://github.com/apache/datafusion/pull/28008) |
+
+> **Trust-boundary aware severity:** The same $O(N^2)$ regex is `LOW` in a Sphinx `docs/` helper (not exposed to untrusted input) yet `HIGH` in a FastAPI/RAG ingestion pipeline where one 500 KB untrusted Markdown payload stalls a worker for ~27 minutes. `ai-sec-gate` automatically contextualizes `docs/` / `dev/` / `scripts/` DoS & SSRF findings to `LOW` while keeping runtime APIs and supply-chain/secret/RCE risks at full severity.
+
 ## The 4-Level Maturity Scale
 
 | Level | Label | Meaning |
