@@ -1492,3 +1492,43 @@ def test_composite_github_action_pinned_and_injection_safe() -> None:
     assert "${{ inputs." not in run_block
     assert "--sarif" in run_block
     assert "--badge" in run_block
+
+
+def test_redos_verbose_flag_strips_comments_and_whitespace(tmp_path: pathlib.Path) -> None:
+    """re.VERBOSE / re.X / (?x) whitespace and comments do not trigger false positives, while real ReDoS still triggers."""
+    from ai_sec_gate.redos import analyze_regex_redos
+
+    safe_verbose = r"""
+        ^              # anchor start
+        [a-z0-9_]+     # identifier (comments with + * should be ignored)
+        (?:-[a-z0-9]+)* # non-overlapping hyphen segments
+        $
+    """
+    assert analyze_regex_redos(safe_verbose, verbose=True) is None
+    assert analyze_regex_redos("(?x)" + safe_verbose) is None
+
+    unsafe_verbose = r"""
+        # Exponential nested quantifier inside verbose regex
+        ([a-z]+)+
+    """
+    assert analyze_regex_redos(unsafe_verbose, verbose=True) is not None
+
+    # End-to-end Python AST detection of re.compile(..., re.VERBOSE | re.IGNORECASE)
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "parser.py").write_text(
+        "import re\n"
+        "SAFE_RE = re.compile(\n"
+        '    r"""\n'
+        "    ^                # start\n"
+        "    [a-z0-9]+        # prefix\n"
+        "    (?:_[a-z0-9]+)*  # suffix\n"
+        '    $""",\n'
+        "    re.VERBOSE | re.IGNORECASE,\n"
+        ")\n"
+        "BAD_RE = re.compile(r'([a-z]+)+ # bad', re.X)\n",
+        encoding="utf-8",
+    )
+    report = evaluate_repository(tmp_path, no_external_sast=True)
+    dos_hits = [f for f in report.findings if f.rule_id == "PY-DOS-001"]
+    assert len(dos_hits) == 1
+    assert dos_hits[0].line == 10
