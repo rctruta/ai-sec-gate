@@ -316,8 +316,12 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 self._check_hash_call(node, func_name)
             regex_call = self._resolve_regex_pattern(node)
             if regex_call is not None:
-                regex_pat, anchored_start = regex_call
-                redos_msg = analyze_regex_redos(regex_pat, anchored_start=anchored_start)
+                regex_pat, anchored_start, is_verbose = regex_call
+                redos_msg = analyze_regex_redos(
+                    regex_pat,
+                    anchored_start=anchored_start,
+                    verbose=is_verbose,
+                )
                 if redos_msg:
                     self.findings.append(
                         Finding(
@@ -639,7 +643,38 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         used = self.compiled_re_methods.get(var)
         return bool(used) and used.issubset(RE_ANCHORED_CALL_NAMES)
 
-    def _resolve_regex_pattern(self, node: ast.Call) -> tuple[str, bool] | None:
+    @classmethod
+    def _expr_has_verbose_flag(cls, expr: ast.expr | None) -> bool:
+        if expr is None:
+            return False
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return cls._expr_has_verbose_flag(expr.left) or cls._expr_has_verbose_flag(expr.right)
+        if isinstance(expr, ast.Attribute) and expr.attr in ("VERBOSE", "X"):
+            return True
+        return isinstance(expr, ast.Name) and expr.id in ("VERBOSE", "X")
+
+    @classmethod
+    def _call_has_verbose_flag(cls, node: ast.Call, fn_name: str) -> bool:
+        for kw in node.keywords:
+            if kw.arg == "flags":
+                return cls._expr_has_verbose_flag(kw.value)
+        pos_map = {
+            "compile": 1,
+            "search": 2,
+            "match": 2,
+            "fullmatch": 2,
+            "findall": 2,
+            "finditer": 2,
+            "split": 3,
+            "sub": 4,
+            "subn": 4,
+        }
+        idx = pos_map.get(fn_name)
+        if idx is not None and len(node.args) > idx:
+            return cls._expr_has_verbose_flag(node.args[idx])
+        return False
+
+    def _resolve_regex_pattern(self, node: ast.Call) -> tuple[str, bool, bool] | None:
         if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
             return None
         if (
@@ -648,16 +683,17 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             and node.func.value.id in self.re_module_aliases
             and node.func.attr in RE_CALL_NAMES
         ):
-            anchored = node.func.attr in RE_ANCHORED_CALL_NAMES or (
-                node.func.attr == "compile" and self._is_compiled_re_anchored_only()
+            fn_name = node.func.attr
+            anchored = fn_name in RE_ANCHORED_CALL_NAMES or (
+                fn_name == "compile" and self._is_compiled_re_anchored_only()
             )
-            return node.args[0].value, anchored
+            return node.args[0].value, anchored, self._call_has_verbose_flag(node, fn_name)
         if isinstance(node.func, ast.Name) and node.func.id in self.re_direct_funcs:
             orig_name = self.re_direct_funcs[node.func.id]
             anchored = orig_name in RE_ANCHORED_CALL_NAMES or (
                 orig_name == "compile" and self._is_compiled_re_anchored_only()
             )
-            return node.args[0].value, anchored
+            return node.args[0].value, anchored, self._call_has_verbose_flag(node, orig_name)
         return None
 
     def _check_weak_kdf_iterations(self, node: ast.Call) -> None:

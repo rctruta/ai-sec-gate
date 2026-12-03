@@ -498,10 +498,68 @@ def _check_sequence_polynomial(
     return None
 
 
-def analyze_regex_redos(pattern: str, *, anchored_start: bool = False) -> str | None:
+def _strip_verbose_pattern(pattern: str) -> str:
+    """Strip unescaped whitespace and `# ...` comments outside `[...]` for re.VERBOSE / (?x)."""
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    in_class = False
+    class_first = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(pattern[i : i + 2])
+            i += 2
+            class_first = False
+            continue
+        if in_class:
+            out.append(ch)
+            if ch == "]" and not class_first:
+                in_class = False
+            class_first = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            class_first = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and pattern[i] != "\n":
+                i += 1
+            continue
+        if ch in " \t\n\r\x0b\x0c":
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_inline_verbose(pattern: str) -> bool:
+    if not pattern.startswith("(?"):
+        return False
+    close = pattern.find(")")
+    if close <= 2:
+        return False
+    flags = pattern[2:close].split("-", 1)[0]
+    return "x" in flags and all(c in "aiLmsux" for c in flags)
+
+
+def analyze_regex_redos(
+    pattern: str,
+    *,
+    anchored_start: bool = False,
+    verbose: bool = False,
+) -> str | None:
     """Return a ReDoS vulnerability description if `pattern` exhibits CWE-1333 backtracking, else None."""
     if not pattern or len(pattern) > 8192:
         return None
+    if verbose or _has_inline_verbose(pattern):
+        pattern = _strip_verbose_pattern(pattern)
+        if not pattern:
+            return None
     root = _parse_regex(pattern)
 
     def _walk(node: _Node, *, top: bool) -> str | None:
