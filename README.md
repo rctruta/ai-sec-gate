@@ -1,10 +1,10 @@
 # ai-sec-gate
 
 [![CI](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
-[![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/sec-posture.json)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/ai-sec-gate?color=blue&cacheSeconds=300)](https://pypi.org/project/ai-sec-gate/)
-[![GitHub Marketplace](https://img.shields.io/github/v/release/rctruta/ai-sec-gate?label=Marketplace&logo=githubactions&logoColor=white&color=2088FF)](https://github.com/marketplace/actions/ai-sec-gate)
-[![Release](https://img.shields.io/github/v/tag/rctruta/ai-sec-gate?label=release&color=blue)](https://github.com/rctruta/ai-sec-gate/releases)
+[![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/sec-posture.json&cacheSeconds=300)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/pypi.json&cacheSeconds=300)](https://pypi.org/project/ai-sec-gate/)
+[![GitHub Marketplace](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/marketplace.json&cacheSeconds=300)](https://github.com/marketplace/actions/ai-sec-gate)
+[![Release](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/release.json&cacheSeconds=300)](https://github.com/rctruta/ai-sec-gate/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://github.com/rctruta/ai-sec-gate/blob/main/LICENSE)
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 
