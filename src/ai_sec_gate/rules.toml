@@ -203,3 +203,7 @@ id = "secret-home-path"
 description = "Pre-commit secret scanner refuses absolute home-directory path"
 rel_path = "probe_sec_home_path.py"
 kind = "home_path"
+
+[sarif]
+schema_uri = "https://json.schemastore.org/sarif-2.1.0.json"
+information_uri = "https://github.com/rctruta/ai-sec-gate"

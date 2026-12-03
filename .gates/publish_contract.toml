@@ -35,6 +35,21 @@ stages = ["postbuild"]
 
 
 [[surfaces]]
+id = "github-action"
+status = "live"
+trigger = "action.yml"
+why = "composite GitHub Action for 1-step CI adoption with SARIF and Shields badge output"
+
+[[surfaces.requires]]
+kind = "file_exists"
+path = "README.md"
+
+[[surfaces.requires]]
+kind = "file_exists"
+path = "LICENSE"
+
+
+[[surfaces]]
 id = "citation"
 status = "planned"
 trigger = "CITATION.cff"

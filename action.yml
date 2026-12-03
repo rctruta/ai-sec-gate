@@ -1,0 +1,102 @@
+name: ai-sec-gate
+description: Verify repository security posture, semantic crypto/auth/AI-surface invariants, dependency CVEs, and active git hooks with SARIF and Shields badge output.
+author: Ramona C. Truta
+
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Target repository path to evaluate.
+    required: false
+    default: "."
+  min-level:
+    description: Minimum required maturity level (1-4).
+    required: false
+    default: "3"
+  prove:
+    description: Run isolated red-team hook probes (--prove, required for Level 4).
+    required: false
+    default: "false"
+  with-deps-audit:
+    description: Run ecosystem dependency CVE audits (pip-audit / npm audit / cargo audit).
+    required: false
+    default: "false"
+  with-clippy:
+    description: Run cargo clippy security lints on Rust workspaces.
+    required: false
+    default: "false"
+  no-external-sast:
+    description: Run only in-process semantic checks without external SAST subprocesses.
+    required: false
+    default: "false"
+  sarif-file:
+    description: Optional output path for a SARIF v2.1.0 report (for github/codeql-action/upload-sarif).
+    required: false
+    default: ""
+  badge-file:
+    description: Optional output path for a Shields.io Endpoint v1 JSON posture badge.
+    required: false
+    default: ""
+  version:
+    description: Optional PyPI version pin for ai-sec-gate (e.g. 0.6.0). Leave empty for latest.
+    required: false
+    default: ""
+
+outputs:
+  maturity-level:
+    description: Achieved maturity level (1-4).
+    value: ${{ steps.run-gate.outputs.maturity_level }}
+  sarif-file:
+    description: Path to the generated SARIF v2.1.0 file (if requested).
+    value: ${{ steps.run-gate.outputs.sarif_file }}
+  badge-file:
+    description: Path to the generated Shields.io badge JSON file (if requested).
+    value: ${{ steps.run-gate.outputs.badge_file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+    - name: Run ai-sec-gate
+      id: run-gate
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_MIN_LEVEL: ${{ inputs.min-level }}
+        INPUT_PROVE: ${{ inputs.prove }}
+        INPUT_WITH_DEPS_AUDIT: ${{ inputs.with-deps-audit }}
+        INPUT_WITH_CLIPPY: ${{ inputs.with-clippy }}
+        INPUT_NO_EXTERNAL_SAST: ${{ inputs.no-external-sast }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_BADGE_FILE: ${{ inputs.badge-file }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        pkg="ai-sec-gate"
+        if [ -n "$INPUT_VERSION" ]; then
+          pkg="ai-sec-gate==${INPUT_VERSION}"
+        fi
+
+        args=(check "$INPUT_PATH" --min-level "$INPUT_MIN_LEVEL")
+        [ "$INPUT_PROVE" = "true" ] && args+=(--prove)
+        [ "$INPUT_WITH_DEPS_AUDIT" = "true" ] && args+=(--with-deps-audit)
+        [ "$INPUT_WITH_CLIPPY" = "true" ] && args+=(--with-clippy)
+        [ "$INPUT_NO_EXTERNAL_SAST" = "true" ] && args+=(--no-external-sast)
+        [ -n "$INPUT_SARIF_FILE" ] && args+=(--sarif "$INPUT_SARIF_FILE")
+        [ -n "$INPUT_BADGE_FILE" ] && args+=(--badge "$INPUT_BADGE_FILE")
+
+        set +e
+        output="$(uvx "$pkg" "${args[@]}" 2>&1)"
+        status=$?
+        set -e
+
+        printf '%s\n' "$output"
+        level="$(printf '%s\n' "$output" | sed -n 's/^Maturity: Level \([1-4]\).*/\1/p' | head -n 1)"
+        echo "maturity_level=${level:-0}" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=${INPUT_SARIF_FILE}" >> "$GITHUB_OUTPUT"
+        echo "badge_file=${INPUT_BADGE_FILE}" >> "$GITHUB_OUTPUT"
+        exit "$status"

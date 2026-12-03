@@ -38,17 +38,36 @@ repos:
         # (while CI enforces --prove --with-deps-audit --min-level 4).
 ```
 
-### 2. CI Level-4 verification & live Shields badge via `uvx`
+### 2. GitHub Action & Code Scanning (SARIF v2.1.0)
+
+Drop `ai-sec-gate` into any GitHub Actions workflow in one step, optionally uploading SARIF v2.1.0 findings directly to the GitHub **Security → Code scanning** tab:
+
+```yaml
+- name: Run ai-sec-gate
+  uses: rctruta/ai-sec-gate@<40-char-commit-sha>
+  with:
+    min-level: "3"            # set to "4" with prove: "true" and with-deps-audit: "true"
+    sarif-file: ai-sec-gate.sarif
+
+- name: Upload SARIF to GitHub Code Scanning
+  if: always()
+  uses: github/codeql-action/upload-sarif@<40-char-commit-sha>
+  with:
+    sarif_file: ai-sec-gate.sarif
+```
+
+### 3. CI Level-4 verification & live Shields badge via `uvx`
 
 ```bash
-# Run directly from PyPI and emit a Shields.io Endpoint v1 badge JSON
-uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 --badge /tmp/sec-posture.json
+# Run directly from PyPI and emit Shields.io badge JSON + SARIF v2.1.0
+uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
+  --badge /tmp/sec-posture.json --sarif /tmp/ai-sec-gate.sarif
 
 # Or pin to an immutable git tag / 40-char commit SHA
 uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.6.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
-### 3. Local CLI & Module Invocation
+### 4. Local CLI & Module Invocation
 
 ```bash
 uv sync

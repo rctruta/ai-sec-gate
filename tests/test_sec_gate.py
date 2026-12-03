@@ -1432,3 +1432,63 @@ def test_p2_agent_markdown_unicode_claude_settings_docker_mcp_and_redos_backref(
     assert "overlapping" in backref_hit
     assert analyze_regex_redos(r"^\s*-\s+id:\s*(.+)") is None
     assert analyze_regex_redos(r"^\s+(.+)!$") is not None
+
+
+def test_sarif_export_and_cli_flags(tmp_path: pathlib.Path, capsys) -> None:
+    """SARIF v2.1.0 output matches GitHub Code Scanning schema and writes via --sarif / --format sarif."""
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "auth.py").write_text(
+        "import hashlib\n"
+        "def hash_password(password: str) -> str:\n"
+        "    return hashlib.sha256(password.encode()).hexdigest()\n"
+        "def legacy_hash(data: bytes) -> str:\n"
+        "    return hashlib.md5(data).hexdigest()\n",
+        encoding="utf-8",
+    )
+
+    sarif_out = tmp_path / "reports" / "sec.sarif"
+    rc = main(["check", str(tmp_path), "--no-external-sast", "--min-level", "1", "--sarif", str(sarif_out)])
+    assert rc == 1  # findings present -> non-zero exit even after writing SARIF
+    assert sarif_out.is_file()
+
+    sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert sarif["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
+    assert len(sarif["runs"]) == 1
+    run = sarif["runs"][0]
+    driver = run["tool"]["driver"]
+    assert driver["name"] == "ai-sec-gate"
+    rule_ids = {r["id"] for r in driver["rules"]}
+    assert "PY-CRYPTO-001" in rule_ids
+    assert "PY-CRYPTO-002" in rule_ids
+    for rule in driver["rules"]:
+        assert "security-severity" in rule["properties"]
+
+    result_rules = {r["ruleId"] for r in run["results"]}
+    assert result_rules == rule_ids
+    for res in run["results"]:
+        loc = res["locations"][0]["physicalLocation"]
+        assert loc["artifactLocation"]["uri"] == "auth.py"
+        assert loc["region"]["startLine"] >= 1
+
+    # Also verify stdout emission via --format sarif
+    capsys.readouterr()
+    rc2 = main(["check", str(tmp_path), "--no-external-sast", "--format", "sarif"])
+    assert rc2 == 1
+    stdout_sarif = json.loads(capsys.readouterr().out)
+    assert stdout_sarif["version"] == "2.1.0"
+    assert len(stdout_sarif["runs"][0]["results"]) == len(run["results"])
+
+
+def test_composite_github_action_pinned_and_injection_safe() -> None:
+    """action.yml pins its upstream actions to 40-char SHAs and passes inputs via env (no raw interpolation)."""
+    action_file = pathlib.Path(__file__).resolve().parents[1] / "action.yml"
+    assert action_file.is_file()
+    text = action_file.read_text(encoding="utf-8")
+    assert "using: composite" in text
+    assert "astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78" in text
+    # Verify shell run block never interpolates ${{ inputs.* }} directly
+    run_block = text.split("run: |", 1)[1]
+    assert "${{ inputs." not in run_block
+    assert "--sarif" in run_block
+    assert "--badge" in run_block
