@@ -24,12 +24,65 @@ def evaluate_posture(root: pathlib.Path, cfg: dict[str, Any]) -> list[PostureChe
     ]
 
 
+_DOTENV_MANIFEST_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pyproject.toml", ("python-dotenv", "django-environ", "pydantic-settings", "environs")),
+    ("requirements.txt", ("python-dotenv", "django-environ", "pydantic-settings", "environs")),
+    ("requirements-dev.txt", ("python-dotenv", "django-environ", "pydantic-settings", "environs")),
+    ("package.json", ('"dotenv"', '"dotenv-expand"', '"dotenv-flow"', '"dotenv-cli"')),
+    ("Cargo.toml", ("dotenvy", "dotenv")),
+    ("go.mod", ("godotenv",)),
+)
+_COMPOSE_FILES: tuple[str, ...] = (
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+)
+
+
+def _gitignore_ignores_env(gitignore: pathlib.Path) -> bool:
+    if not gitignore.is_file():
+        return False
+    for raw in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        if line in (".env", "/.env", ".env*", "/.env*", "*.env"):
+            return True
+    return False
+
+
+def _detect_dotenv_usage(root: pathlib.Path) -> str | None:
+    """Return a concise description of detected .env/dotenv usage, or None if repo does not use dotenv."""
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        if entry.is_file() and (entry.name == ".env" or entry.name.startswith(".env.")):
+            return f"found `{entry.name}`"
+
+    for compose_name in _COMPOSE_FILES:
+        cpath = root / compose_name
+        if cpath.is_file():
+            text = strip_yaml_comments(cpath.read_text(encoding="utf-8", errors="ignore"))
+            if "env_file:" in text:
+                return f"`env_file:` in `{compose_name}`"
+
+    for manifest_name, tokens in _DOTENV_MANIFEST_TOKENS:
+        mpath = root / manifest_name
+        if mpath.is_file():
+            text = mpath.read_text(encoding="utf-8", errors="ignore").lower()
+            for tok in tokens:
+                if tok in text:
+                    clean_tok = tok.strip('"')
+                    return f"`{clean_tok}` in `{manifest_name}`"
+    return None
+
+
 def _check_env_hygiene(root: pathlib.Path) -> PostureCheck:
-    gitignore = root / ".gitignore"
-    ignored = False
-    if gitignore.is_file():
-        lines = [ln.strip() for ln in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()]
-        ignored = ".env" in lines or ".env*" in lines
+    ignored = _gitignore_ignores_env(root / ".gitignore")
 
     tracked = False
     if (root / ".git").exists():
@@ -45,9 +98,23 @@ def _check_env_hygiene(root: pathlib.Path) -> PostureCheck:
 
     if tracked:
         return PostureCheck("POSTURE-ENV", False, 1, ".env is tracked in git.")
-    if not ignored:
-        return PostureCheck("POSTURE-ENV", False, 3, ".env is missing from .gitignore.")
-    return PostureCheck("POSTURE-ENV", True, 2, ".env is gitignored and untracked.")
+    if ignored:
+        return PostureCheck("POSTURE-ENV", True, 2, ".env is gitignored and untracked.")
+
+    dotenv_signal = _detect_dotenv_usage(root)
+    if dotenv_signal is not None:
+        return PostureCheck(
+            "POSTURE-ENV",
+            False,
+            3,
+            f"Dotenv usage detected ({dotenv_signal}), but .env is missing from .gitignore.",
+        )
+    return PostureCheck(
+        "POSTURE-ENV",
+        True,
+        2,
+        "N/A — no .env file or dotenv usage detected (optional: add '.env' to .gitignore as defense-in-depth).",
+    )
 
 
 def _check_secret_scanning(root: pathlib.Path) -> PostureCheck:
@@ -111,7 +178,16 @@ def _check_sast_configured(root: pathlib.Path) -> PostureCheck:
         if (root / js_cfg).is_file():
             return PostureCheck("POSTURE-SAST", True, 3, f"JS/TS static analyzer configured ({js_cfg}).")
 
-    return PostureCheck("POSTURE-SAST", False, 3, "No SAST rule set (Ruff 'S', Clippy lints, ESLint/Biome, or ai-sec-gate hook) configured.")
+    for go_cfg in (".golangci.yml", ".golangci.yaml"):
+        if (root / go_cfg).is_file():
+            return PostureCheck("POSTURE-SAST", True, 3, f"Go static analyzer configured ({go_cfg}).")
+    if (root / "go.mod").is_file():
+        for wf in _workflow_files(root):
+            wf_text = strip_yaml_comments(wf.read_text(encoding="utf-8", errors="ignore"))
+            if "gosec" in wf_text or "golangci-lint" in wf_text:
+                return PostureCheck("POSTURE-SAST", True, 3, f"Go SAST configured in {wf.name}.")
+
+    return PostureCheck("POSTURE-SAST", False, 3, "No SAST rule set (Ruff 'S', Clippy lints, ESLint/Biome, golangci-lint/gosec, or ai-sec-gate hook) configured.")
 
 
 def _workflow_files(root: pathlib.Path) -> list[pathlib.Path]:
@@ -163,11 +239,15 @@ def _check_ci_dep_audit(root: pathlib.Path) -> PostureCheck:
         "yarn npm audit",
         "cargo audit",
         "cargo-audit",
+        "govulncheck",
         "--with-deps-audit",
     )
+    action_audit_re = re.compile(r"with-deps-audit\s*:\s*['\"]?true['\"]?", re.IGNORECASE)
     for wf in workflows:
         text = strip_yaml_comments(wf.read_text(encoding="utf-8", errors="ignore"))
         for tok in audit_tokens:
             if tok in text:
                 return PostureCheck("POSTURE-DEP-AUDIT", True, 4, f"CI dependency audit ('{tok}') found in {wf.name}.")
+        if action_audit_re.search(text):
+            return PostureCheck("POSTURE-DEP-AUDIT", True, 4, f"CI dependency audit ('with-deps-audit: true') found in {wf.name}.")
     return PostureCheck("POSTURE-DEP-AUDIT", False, 4, "No dependency vulnerability audit found in CI workflows.")

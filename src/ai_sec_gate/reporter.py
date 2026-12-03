@@ -351,22 +351,40 @@ def format_markdown_report(
         ]
     )
     for p in report.posture:
-        badge = "PASS" if p.passed else "FAIL"
+        if p.passed and p.detail.startswith("N/A"):
+            badge = "N/A"
+        else:
+            badge = "PASS" if p.passed else "FAIL"
         safe_detail = p.detail.replace("|", "\\|")
         lines.append(f"| **{badge}** | `{p.check_id}` | L{p.required_for_level} | {safe_detail} |")
 
+    detected_langs = {a.language for a in detected_adapters}
     failing_posture = [p for p in report.posture if not p.passed]
     if failing_posture:
         lines.extend(["", "### Action Plan to Level Up Posture"])
         for p in failing_posture:
             pdoc = posture_docs.get(p.check_id)
             if pdoc:
+                fix_text = pdoc["fix"]
+                if p.check_id == "POSTURE-DEP-AUDIT":
+                    native_cmds: list[str] = []
+                    if "python" in detected_langs:
+                        native_cmds.append("`uvx pip-audit` (Python)")
+                    if "rust" in detected_langs:
+                        native_cmds.append("`cargo audit` (Rust)")
+                    if "javascript" in detected_langs:
+                        native_cmds.append("`npm audit --audit-level=high` (JS/TS)")
+                    if native_cmds:
+                        fix_text = (
+                            f"Native CLI alternative for this repo: {', '.join(native_cmds)}.\n\n"
+                            + fix_text
+                        )
                 lines.extend(
                     [
                         "",
                         f"#### `{p.check_id}` — {pdoc['title']} (Required for Level {p.required_for_level})",
                         f"- **Why it matters:** {pdoc['why']}",
-                        f"- **How to fix:** {pdoc['fix']}",
+                        f"- **How to fix:** {fix_text}",
                     ]
                 )
 

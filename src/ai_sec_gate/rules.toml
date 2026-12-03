@@ -464,8 +464,8 @@ action = "Pin git dependencies to an immutable `rev` commit SHA and commit `Carg
 
 [posture_docs.POSTURE-ENV]
 title = "Keep `.env` Secrets Out of Git"
-why = "Untracked `.env` files are easily committed by accident (`git add -A`) unless explicitly ignored."
-fix = """Add `.env` and `.env.*` (except `.env.example`) to `.gitignore`:
+why = "Repositories that use `.env` / dotenv files risk leaking live credentials on `git add -A` unless `.env` is explicitly gitignored. (Repos with no `.env` files or dotenv usage pass as N/A.)"
+fix = """Add `.env` and `.env.*` (except `.env.example`) to `.gitignore`, and if `.env` was committed, untrack it (`git rm --cached .env`) and rotate exposed secrets:
 ```gitignore
 .env
 .env.*
@@ -486,7 +486,7 @@ fix = """Add `gitleaks` pinned to a 40-char commit SHA in `.pre-commit-config.ya
 [posture_docs.POSTURE-SAST]
 title = "Enable Static Application Security Testing (SAST)"
 why = "Baseline linters catch syntax/style issues but miss security anti-patterns unless security rule sets or `ai-sec-gate` are enabled."
-fix = """Enable language security lints (`ruff` Bandit `S` for Python, `clippy` for Rust, `eslint` security for JS/TS, `gosec` for Go) or wire the `ai-sec-gate` pre-commit hook:
+fix = """Enable language security lints (`ruff` Bandit `S` for Python, `clippy` for Rust, `eslint` security for JS/TS, `golangci-lint`/`gosec` for Go) or wire the `ai-sec-gate` pre-commit hook:
 ```yaml
 - repo: https://github.com/rctruta/ai-sec-gate
   rev: v0.9.0
@@ -500,15 +500,25 @@ why = "Mutable version tags like `@v4` or `@main` can be silently retargeted if 
 fix = """Pin every `uses:` reference in `.github/workflows/*.yml` to its full 40-char commit SHA with a version comment:
 ```yaml
 - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+```
+Resolve any Action tag to its immutable 40-char commit SHA (or automate bulk pinning with `pinact` / Dependabot):
+```bash
+gh api repos/actions/checkout/commits/v5 --jq .sha
+# or without gh CLI:
+git ls-remote https://github.com/actions/checkout refs/tags/v5
 ```"""
 
 [posture_docs.POSTURE-DEP-AUDIT]
 title = "Add Automated Dependency CVE Auditing in CI"
 why = "Clean code still ships critical vulnerabilities when locked third-party dependencies acquire new CVEs over time."
-fix = """Run `ai-sec-gate` with `--with-deps-audit` (or `pip-audit` / `npm audit` / `cargo audit`) on PRs and a weekly schedule:
+fix = """Run `ai-sec-gate` with `with-deps-audit: "true"` (or your ecosystem's native auditor: `pip-audit`, `npm audit`, `cargo audit`, `govulncheck`) on PRs and a weekly schedule:
 ```yaml
-- uses: rctruta/ai-sec-gate@<40-char-commit-sha>
+- uses: rctruta/ai-sec-gate@fcc60cfca2dacfff6f163dc5638dffff81e8b3ba # v0.9.0
   with:
     with-deps-audit: "true"
     sarif-file: ai-sec-gate.sarif
+```
+To pin a newer release tag, resolve its 40-char commit SHA first:
+```bash
+git ls-remote https://github.com/rctruta/ai-sec-gate refs/tags/v0.9.0
 ```"""
