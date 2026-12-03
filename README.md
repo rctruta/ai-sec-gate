@@ -26,6 +26,13 @@ uvx ai-sec-gate check github:owner/repo@main
 # Scan any PyPI package directly (safe sdist/wheel extraction, no code execution)
 uvx ai-sec-gate check pypi:some-package
 uvx ai-sec-gate check pypi:some-package==1.2.3
+
+# Generate an owner-ready Markdown audit report (code snippets, crate/file hotspots, & copy-paste fixes)
+uvx ai-sec-gate check https://github.com/owner/repo --report audit-report.md
+
+# Explain any rule or posture check (CWE, OWASP mapping, real-world impact, & remediation)
+uvx ai-sec-gate explain PY-CRYPTO-002
+uvx ai-sec-gate explain --all
 ```
 
 > Remote targets (`https://...`, `github:...`, `pypi:...`) are scanned statically in an isolated temporary directory with git hooks and symlinks disabled; `--prove` is refused on remote targets so untrusted repository hooks are never executed.
@@ -50,7 +57,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.8.0  # or 40-char commit SHA
+    rev: v0.9.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -83,7 +90,7 @@ uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
   --badge /tmp/sec-posture.json --sarif /tmp/ai-sec-gate.sarif
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.8.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.9.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 4. Developing `ai-sec-gate` from Source

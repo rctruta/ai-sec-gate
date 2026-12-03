@@ -1624,3 +1624,163 @@ def test_remote_target_parsing_security_and_archive_confinement(tmp_path: pathli
     out = json.loads(capsys.readouterr().out)
     assert out["target"] == "https://github.com/owner/demo"
     assert out["summary"]["total_findings"] == 1
+
+
+def test_markdown_owner_report_snippets_redaction_hotspots_and_explain(tmp_path: pathlib.Path, capsys) -> None:
+    """Markdown owner report includes CWE/OWASP explanations, annotated snippets, secret redaction, hotspot grouping, and explain CLI."""
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/a", "crates/b"]\n', encoding="utf-8")
+    (tmp_path / "crates" / "a" / "src").mkdir(parents=True)
+    (tmp_path / "crates" / "b" / "src").mkdir(parents=True)
+    (tmp_path / "crates" / "a" / "src" / "hot.rs").write_text(
+        "pub fn f(x: &[u8]) -> u8 {\n"
+        "    let a = unsafe { *x.get_unchecked(0) };\n"
+        "    let b = unsafe { *x.get_unchecked(1) };\n"
+        "    let c = unsafe { *x.get_unchecked(2) };\n"
+        "    a + b + c\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "crates" / "b" / "src" / "other.rs").write_text(
+        "pub fn g(x: &[u8]) -> u8 {\n"
+        "    unsafe { *x.get_unchecked(0) }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "cfg.py").write_text(
+        'import os\nSECRET_KEY = os.getenv("API_SECRET", "super-real-secret-value-12345")\n',
+        encoding="utf-8",
+    )
+
+    md_path = tmp_path / "out" / "audit.md"
+    rc = main(
+        [
+            "check",
+            str(tmp_path),
+            "--no-external-sast",
+            "--min-level",
+            "3",
+            "--report",
+            str(md_path),
+            "--max-snippets",
+            "2",
+        ]
+    )
+    assert rc == 1
+    assert md_path.is_file()
+    md = md_path.read_text(encoding="utf-8")
+
+    # Executive summary & priority grouping (sanitized local title, no raw host path leak)
+    assert f"# Security Audit Report — `{tmp_path.name}`" in md
+    assert str(tmp_path) not in md.splitlines()[0]
+    assert "## Executive Summary" in md
+    assert "## Findings by Priority" in md
+    assert "RS-UNSAFE-001" in md
+    assert "CWE-787" in md
+    assert "PY-CRED-001" in md
+    assert "CWE-798" in md
+    # Module hotspot breakdown for 4+ occurrences across 2+ files
+    assert "Where to Start (Top Hotspots by Module & File)" in md
+    assert "crates/a/src/hot.rs" in md
+    # Diverse snippet selection picks across BOTH crates/a and crates/b instead of duplicating hot.rs
+    assert "`crates/a/src/hot.rs:2`" in md
+    assert "`crates/b/src/other.rs:2`" in md
+    # Annotated snippet pointer & collapsible overflow
+    assert "> 2 |" in md
+    assert "<details><summary>View remaining 2 location(s)" in md
+    # Secret literal MUST be redacted inside snippets!
+    assert "super-real-secret-value-12345" not in md
+    assert "[REDACTED]" in md
+    # Actionable posture plan
+    assert "Action Plan to Level Up Posture" in md
+    assert "POSTURE-CI-SHA" in md
+
+    # Verify explain CLI
+    capsys.readouterr()
+    assert main(["explain", "RS-UNSAFE-001"]) == 0
+    exp_out = capsys.readouterr().out
+    assert "CWE-787" in exp_out
+    assert "// SAFETY:" in exp_out
+
+    assert main(["explain", "--all"]) == 0
+    all_out = capsys.readouterr().out
+    assert "PY-CRYPTO-002" in all_out
+    assert "POSTURE-CI-SHA" in all_out
+
+    assert main(["explain", "NO-SUCH-RULE"]) == 2
+
+
+def test_v090_false_positive_guards_ast_md5_and_os_walk(tmp_path: pathlib.Path) -> None:
+    """SQL/AST `exp.MD5(...)` and `os.walk()`/`os.listdir()` filename joins stay quiet while real crypto/path bugs fire."""
+    _init_minimal_py_repo(
+        tmp_path,
+        (
+            "import os\n\n"
+            "class Exp:\n"
+            "    class MD5:\n"
+            "        def __init__(self, this):\n"
+            "            self.this = this\n\n"
+            "def parse_sql(exp, arg):\n"
+            "    return exp.MD5(this=arg)\n\n"
+            "def collect_files(directory: str) -> list[str]:\n"
+            "    found: list[str] = []\n"
+            "    for root, dirs, files in os.walk(directory):\n"
+            "        for filename in files:\n"
+            "            found.append(os.path.join(root, filename))\n"
+            "        for dirname in dirs:\n"
+            "            found.append(os.path.join(root, dirname))\n"
+            "    for filename in os.listdir(directory):\n"
+            "        found.append(os.path.join(directory, filename))\n"
+            "    return found\n"
+        ),
+    )
+    clean_rep = evaluate_repository(tmp_path, no_external_sast=True)
+    assert clean_rep.findings == [], f"Unexpected false positives: {clean_rep.findings}"
+
+    # Real broken crypto & untrusted path joins MUST still fire
+    md5_upper = "M" + "D5"
+    md5_lower = "m" + "d5"
+    (tmp_path / "src" / "real_bugs.py").write_text(
+        (
+            "import hashlib\n"
+            "import os\n"
+            "from cryptography.hazmat.primitives import hashes\n"
+            f"from cryptography.hazmat.primitives.hashes import {md5_upper}\n\n"
+            f"H1 = hashlib.{md5_lower}(b'abc')\n"
+            f"H2 = hashes.{md5_upper}()\n"
+            f"H3 = {md5_upper}()\n\n"
+            "def read_upload(base: str, user_filename: str) -> str:\n"
+            "    return os.path.join(base, user_filename)\n"
+        ),
+        encoding="utf-8",
+    )
+    bug_rep = evaluate_repository(tmp_path, no_external_sast=True)
+    rules = [f.rule_id for f in bug_rep.findings]
+    assert rules.count("PY-CRYPTO-001") == 3
+    assert rules.count("PY-PATH-001") == 1
+
+    # Rustfmt-wrapped `// SAFETY:` before `let x =\n    unsafe { ... };` must NOT trigger RS-UNSAFE-001
+    rs_dir = tmp_path / "rust_wrap"
+    (rs_dir / "src").mkdir(parents=True)
+    (rs_dir / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (rs_dir / "Cargo.toml").write_text('[package]\nname = "wrap"\nversion = "0.1.0"\n', encoding="utf-8")
+    (rs_dir / "src" / "lib.rs").write_text(
+        (
+            "pub fn ok(buf: &[u8]) -> u8 {\n"
+            "    // SAFETY: caller verified buf is non-empty.\n"
+            "    let existing_value =\n"
+            "        unsafe { *buf.get_unchecked(0) };\n"
+            "    existing_value\n"
+            "}\n"
+            "pub fn bad(buf: &[u8]) -> u8 {\n"
+            "    let v =\n"
+            "        unsafe { *buf.get_unchecked(0) };\n"
+            "    v\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    rs_rep = evaluate_repository(rs_dir, no_external_sast=True)
+    assert len(rs_rep.findings) == 1
+    assert rs_rep.findings[0].rule_id == "RS-UNSAFE-001"
+    assert rs_rep.findings[0].line == 9

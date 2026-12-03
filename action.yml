@@ -8,7 +8,7 @@ branding:
 
 inputs:
   path:
-    description: Target repository path to evaluate.
+    description: Target repository path, HTTPS Git URL, github:owner/repo, or pypi:<package>.
     required: false
     default: "."
   min-level:
@@ -39,8 +39,16 @@ inputs:
     description: Optional output path for a Shields.io Endpoint v1 JSON posture badge.
     required: false
     default: ""
+  report-file:
+    description: Optional output path for an owner-ready Markdown security audit report.
+    required: false
+    default: ""
+  write-summary:
+    description: Append the Markdown security report to GitHub Actions Step Summary (true/false).
+    required: false
+    default: "true"
   version:
-    description: Optional PyPI version pin for ai-sec-gate (e.g. 0.6.0). Leave empty for latest.
+    description: Optional PyPI version pin for ai-sec-gate (e.g. 0.9.0). Use 'local' to run from the action checkout.
     required: false
     default: ""
 
@@ -54,6 +62,9 @@ outputs:
   badge-file:
     description: Path to the generated Shields.io badge JSON file (if requested).
     value: ${{ steps.run-gate.outputs.badge_file }}
+  report-file:
+    description: Path to the generated Markdown report file (if requested).
+    value: ${{ steps.run-gate.outputs.report_file }}
 
 runs:
   using: composite
@@ -65,6 +76,7 @@ runs:
       id: run-gate
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         INPUT_PATH: ${{ inputs.path }}
         INPUT_MIN_LEVEL: ${{ inputs.min-level }}
         INPUT_PROVE: ${{ inputs.prove }}
@@ -73,12 +85,24 @@ runs:
         INPUT_NO_EXTERNAL_SAST: ${{ inputs.no-external-sast }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_BADGE_FILE: ${{ inputs.badge-file }}
+        INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
         INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        pkg="ai-sec-gate"
-        if [ -n "$INPUT_VERSION" ]; then
-          pkg="ai-sec-gate==${INPUT_VERSION}"
+        if [ "$INPUT_VERSION" = "local" ]; then
+          runner=(uvx --from "$ACTION_PATH" ai-sec-gate)
+        elif [ -n "$INPUT_VERSION" ]; then
+          runner=(uvx "ai-sec-gate==${INPUT_VERSION}")
+        else
+          runner=(uvx ai-sec-gate)
+        fi
+
+        effective_report="$INPUT_REPORT_FILE"
+        cleanup_report=""
+        if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -z "$effective_report" ]; then
+          effective_report="$(mktemp /tmp/ai-sec-gate-summary-XXXXXX.md)"
+          cleanup_report="$effective_report"
         fi
 
         args=(check "$INPUT_PATH" --min-level "$INPUT_MIN_LEVEL")
@@ -88,15 +112,22 @@ runs:
         [ "$INPUT_NO_EXTERNAL_SAST" = "true" ] && args+=(--no-external-sast)
         [ -n "$INPUT_SARIF_FILE" ] && args+=(--sarif "$INPUT_SARIF_FILE")
         [ -n "$INPUT_BADGE_FILE" ] && args+=(--badge "$INPUT_BADGE_FILE")
+        [ -n "$effective_report" ] && args+=(--report "$effective_report")
 
         set +e
-        output="$(uvx "$pkg" "${args[@]}" 2>&1)"
+        output="$("${runner[@]}" "${args[@]}" 2>&1)"
         status=$?
         set -e
 
         printf '%s\n' "$output"
+        if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$effective_report" ]; then
+          cat "$effective_report" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        [ -n "$cleanup_report" ] && rm -f "$cleanup_report"
+
         level="$(printf '%s\n' "$output" | sed -n 's/^Maturity: Level \([1-4]\).*/\1/p' | head -n 1)"
         echo "maturity_level=${level:-0}" >> "$GITHUB_OUTPUT"
         echo "sarif_file=${INPUT_SARIF_FILE}" >> "$GITHUB_OUTPUT"
         echo "badge_file=${INPUT_BADGE_FILE}" >> "$GITHUB_OUTPUT"
+        echo "report_file=${INPUT_REPORT_FILE}" >> "$GITHUB_OUTPUT"
         exit "$status"

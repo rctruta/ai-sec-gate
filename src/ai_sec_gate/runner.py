@@ -1,7 +1,9 @@
 """Orchestrates adapters, posture checks, active probes, and maturity scoring."""
 from __future__ import annotations
 
+from dataclasses import replace
 import pathlib
+import re
 
 from ai_sec_gate.adapters import get_adapters
 from ai_sec_gate.config import load_config
@@ -15,6 +17,63 @@ from ai_sec_gate.models import (
 )
 from ai_sec_gate.posture import evaluate_posture
 from ai_sec_gate.prover import run_active_probes
+
+SECRET_SNIPPET_RULES = frozenset({"MCP-SECRET-001", "PY-CRED-001", "JS-CRED-001"})
+_QUOTED_LIT_RE = re.compile(r"""(['"])([^'"\n]{6,})\1""")
+
+
+def _build_snippet(
+    root: pathlib.Path,
+    finding: Finding,
+    file_cache: dict[str, list[str] | None],
+    *,
+    context: int = 2,
+) -> str:
+    """Extract an annotated ±context code snippet for a finding, redacting literals on secret rules."""
+    if finding.line <= 0 or not finding.path:
+        return ""
+    if finding.path not in file_cache:
+        full = (root / finding.path).resolve()
+        try:
+            if not full.is_relative_to(root) or not full.is_file():
+                file_cache[finding.path] = None
+            else:
+                file_cache[finding.path] = full.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            file_cache[finding.path] = None
+
+    lines = file_cache[finding.path]
+    if not lines or finding.line > len(lines):
+        return ""
+
+    start = max(1, finding.line - context)
+    end = min(len(lines), finding.line + context)
+    width = len(str(end))
+    redact = finding.rule_id in SECRET_SNIPPET_RULES
+    out: list[str] = []
+    for ln in range(start, end + 1):
+        text = lines[ln - 1]
+        if redact and ln == finding.line:
+            text = _QUOTED_LIT_RE.sub(r'\1[REDACTED]\1', text)
+        if len(text) > 140:
+            text = text[:137] + "..."
+        marker = ">" if ln == finding.line else " "
+        out.append(f"{marker} {ln:>{width}} | {text}")
+    return "\n".join(out)
+
+
+def _enrich_snippets(root: pathlib.Path, adapter_results: list[AdapterResult]) -> None:
+    file_cache: dict[str, list[str] | None] = {}
+    for res in adapter_results:
+        if not res.findings:
+            continue
+        enriched: list[Finding] = []
+        for f in res.findings:
+            if f.snippet:
+                enriched.append(f)
+            else:
+                enriched.append(replace(f, snippet=_build_snippet(root, f, file_cache)))
+        res.findings = enriched
 
 
 def compute_maturity(
@@ -72,6 +131,7 @@ def evaluate_repository(
                 )
             )
 
+    _enrich_snippets(root, adapter_results)
     probes = run_active_probes(root, cfg) if run_probes else []
 
     all_findings: list[Finding] = []
