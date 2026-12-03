@@ -207,3 +207,11 @@ kind = "home_path"
 [sarif]
 schema_uri = "https://json.schemastore.org/sarif-2.1.0.json"
 information_uri = "https://github.com/rctruta/ai-sec-gate"
+
+[remote]
+github_host = "github.com"
+pypi_host = "pypi.org"
+allowed_pypi_download_hosts = ["files.pythonhosted.org", "pypi.org"]
+max_download_bytes = 104857600
+clone_timeout_seconds = 90
+http_timeout_seconds = 30

@@ -12,6 +12,24 @@ Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavi
 
 General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken primitives like `md5` or `eval`, yet miss AI-era failure modes: invisible Unicode prompt-injection tags in `AGENTS.md` / `.cursorrules`, unpinned MCP server runners (`npx -y`), plain `sha256` on user passwords, catastrophic ReDoS regexes (`CWE-1333`), JWT/CORS verification bypasses, unpinned `trust_remote_code=True` model loads, `os.path.join` traversal traps, and undocumented Rust `unsafe` blocks. `ai-sec-gate` pairs semantic source and AI-surface checks across Python, JS/TS, and Rust with repository posture verification and isolated red-team hook probes.
 
+## Quickstart (Run Anywhere with `uvx` — No Install Required)
+
+```bash
+# Scan the current repository or any local directory
+uvx ai-sec-gate check .
+uvx ai-sec-gate check /path/to/any-repo
+
+# Scan any public Git repository directly (safe shallow clone, hooks disabled)
+uvx ai-sec-gate check https://github.com/owner/repo
+uvx ai-sec-gate check github:owner/repo@main
+
+# Scan any PyPI package directly (safe sdist/wheel extraction, no code execution)
+uvx ai-sec-gate check pypi:some-package
+uvx ai-sec-gate check pypi:some-package==1.2.3
+```
+
+> Remote targets (`https://...`, `github:...`, `pypi:...`) are scanned statically in an isolated temporary directory with git hooks and symlinks disabled; `--prove` is refused on remote targets so untrusted repository hooks are never executed.
+
 ## The 4-Level Maturity Scale
 
 | Level | Label | Meaning |
@@ -32,7 +50,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.7.0  # or 40-char commit SHA
+    rev: v0.8.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -65,10 +83,12 @@ uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
   --badge /tmp/sec-posture.json --sarif /tmp/ai-sec-gate.sarif
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.7.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.8.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
-### 4. Local CLI & Module Invocation
+### 4. Developing `ai-sec-gate` from Source
+
+Run these commands inside a local clone of `ai-sec-gate` (outside this repo, use `uvx ai-sec-gate ...` or `uv tool install ai-sec-gate`):
 
 ```bash
 uv sync
@@ -81,7 +101,7 @@ uv run python3 -m ai_sec_gate check . --with-clippy
 uv run ai-sec-gate check /path/to/repo --prove --min-level 4 --format json
 uv run ai-sec-gate check /path/to/repo --prove --format shields
 
-# Run only the isolated hook prover against a repository
+# Run only the isolated hook prover against a local repository
 uv run ai-sec-gate prove /path/to/repo
 ```
 

@@ -1535,3 +1535,92 @@ def test_redos_verbose_flag_strips_comments_and_whitespace(tmp_path: pathlib.Pat
     dos_hits = [f for f in report.findings if f.rule_id == "PY-DOS-001"]
     assert len(dos_hits) == 1
     assert dos_hits[0].line == 10
+
+
+def test_remote_target_parsing_security_and_archive_confinement(tmp_path: pathlib.Path, monkeypatch, capsys) -> None:
+    """Remote target parser enforces HTTPS-only, blocks --prove and Zip/Tar Slip, and scans cleanly."""
+    import io
+    import tarfile
+    import zipfile
+    from contextlib import contextmanager
+    import pytest
+    from ai_sec_gate import cli
+    from ai_sec_gate.remote import (
+        RemoteTargetError,
+        _parse_git_spec,
+        _safe_extract_tar,
+        _safe_extract_zip,
+        is_remote_target,
+    )
+
+    assert is_remote_target("https://github.com/owner/repo")
+    assert is_remote_target("github:owner/repo@main")
+    assert is_remote_target("pypi:requests==2.32.0")
+    assert not is_remote_target("./local/repo")
+
+    clone_url, ref, display = _parse_git_spec("https://github.com/benchouse/semglot", "github.com")
+    assert clone_url == "https://github.com/benchouse/semglot.git"
+    assert ref is None
+    assert display == "https://github.com/benchouse/semglot"
+
+    clone_url2, ref2, display2 = _parse_git_spec("https://github.com/owner/repo/tree/v1.0", "github.com")
+    assert clone_url2 == "https://github.com/owner/repo.git"
+    assert ref2 == "v1.0"
+    assert display2 == "https://github.com/owner/repo@v1.0"
+
+    clone_url3, ref3, display3 = _parse_git_spec("github:owner/repo@main", "github.com")
+    assert clone_url3 == "https://github.com/owner/repo.git"
+    assert ref3 == "main"
+    assert display3 == "https://github.com/owner/repo@main"
+
+    for bad in (
+        "http://github.com/owner/repo",
+        "file:///etc/passwd",
+        "ssh://git@github.com/owner/repo",
+        "ext::sh -c id",
+        "github:owner/../evil",
+        "github:owner/repo@--upload-pack=evil",
+    ):
+        with pytest.raises(RemoteTargetError):
+            _parse_git_spec(bad, "github.com")
+
+    # --prove and prove subcommand MUST be refused against remote targets (never execute untrusted hooks)
+    assert main(["check", "https://github.com/owner/repo", "--prove"]) == 2
+    assert "refusing to run --prove" in capsys.readouterr().err.lower()
+    assert main(["prove", "github:owner/repo"]) == 2
+    assert "refusing to run --prove" in capsys.readouterr().err.lower()
+
+    # Zip Slip rejection
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("../../escape.py", "x = 1\n")
+    with pytest.raises(RemoteTargetError, match="escapes target directory"):
+        _safe_extract_zip(zbuf.getvalue(), tmp_path / "zip_out")
+
+    # Tar Slip rejection
+    tbuf = io.BytesIO()
+    with tarfile.open(fileobj=tbuf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="../escape.py")
+        payload = b"x = 1\n"
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    with pytest.raises(RemoteTargetError, match="escapes target directory"):
+        _safe_extract_tar(tbuf.getvalue(), tmp_path / "tar_out")
+
+    # End-to-end CLI scan against a mocked remote checkout preserves display URL as report.target
+    fake_repo = tmp_path / "cloned"
+    fake_repo.mkdir()
+    (fake_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (fake_repo / "app.py").write_text("import hashlib\ndef f(password):\n    return hashlib.sha256(password.encode()).hexdigest()\n", encoding="utf-8")
+
+    @contextmanager
+    def _fake_acquire(spec: str):
+        yield fake_repo, "https://github.com/owner/demo"
+
+    monkeypatch.setattr(cli, "acquire_remote_target", _fake_acquire)
+    capsys.readouterr()
+    rc = main(["check", "https://github.com/owner/demo", "--no-external-sast", "--format", "json"])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["target"] == "https://github.com/owner/demo"
+    assert out["summary"]["total_findings"] == 1
