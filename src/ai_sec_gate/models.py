@@ -77,6 +77,7 @@ class SecurityReport:
     posture: list[PostureCheck]
     adapters: list[AdapterResult]
     probes: list[ProbeResult] = field(default_factory=list)
+    suppressed_count: int = 0
 
     @property
     def findings(self) -> list[Finding]:
@@ -92,6 +93,7 @@ class SecurityReport:
             "maturity_label": self.level.name,
             "summary": {
                 "total_findings": len(self.findings),
+                "suppressed_findings": self.suppressed_count,
                 "posture_passed": sum(1 for p in self.posture if p.passed),
                 "posture_total": len(self.posture),
                 "probes_blocked": sum(1 for p in self.probes if p.blocked),

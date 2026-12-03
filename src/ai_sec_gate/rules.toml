@@ -152,6 +152,10 @@ level_1_rules = [
     "PY-AUTH-005",
     "PY-AI-001",
     "PY-AI-002",
+    "PY-EXEC-001",
+    "PY-SQL-001",
+    "PY-TLS-001",
+    "PY-DESER-001",
     "JS-CRYPTO-001",
     "JS-RAND-001",
     "JS-EXEC-001",
@@ -159,6 +163,10 @@ level_1_rules = [
     "JS-AUTH-005",
     "RS-CRYPTO-001",
     "RS-TLS-001",
+    "GO-CRYPTO-001",
+    "GO-TLS-001",
+    "GO-EXEC-001",
+    "GO-SQL-001",
     "SEC-UNICODE-001",
     "MCP-SECRET-001",
 ]
@@ -315,6 +323,41 @@ owasp = "OWASP A06:2021 Vulnerable & Outdated Components"
 why = "Nested or overlapping unbounded quantifiers cause exponential O(2^N) or polynomial O(N^2) backtracking on adversarial or malformed inputs, stalling worker threads or event loops."
 action = "Anchor patterns (`^` / `\\b`), use non-overlapping character classes or Python 3.11+ possessive quantifiers (`*+`, `++`), and bound input length."
 
+[rule_docs.PY-EXEC-001]
+title = "Dynamic Shell or Code Injection (`eval`/`exec`/`shell=True`)"
+cwe = "CWE-78"
+owasp = "OWASP A03:2021 Injection"
+why = "Passing dynamic strings to `eval()`, `exec()`, `os.system()`, or `subprocess.*(..., shell=True)` allows attackers or prompt-injected inputs to execute arbitrary OS commands or Python code."
+action = "Pass explicit argv lists with `shell=False` for subprocesses, and use `ast.literal_eval()` or explicit dispatch maps instead of `eval()`/`exec()`."
+
+[rule_docs.PY-SQL-001]
+title = "SQL Injection via Dynamic Query Formatting"
+cwe = "CWE-89"
+owasp = "OWASP A03:2021 Injection"
+why = "Interpolating variables into SQL strings with f-strings, `%`, `+`, or `.format()` lets attackers alter query logic, exfiltrate tables, or drop data."
+action = "Use parameterized queries (`cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))`) or ORM query builders."
+
+[rule_docs.PY-TLS-001]
+title = "TLS Certificate Verification Disabled in Python"
+cwe = "CWE-295"
+owasp = "OWASP A05:2021 Security Misconfiguration"
+why = "Setting `verify=False` or calling `ssl._create_unverified_context()` accepts forged certificates and exposes credentials and data to MITM interception."
+action = "Remove `verify=False` and use `ssl.create_default_context()` or an explicit trusted CA bundle."
+
+[rule_docs.PY-DESER-001]
+title = "Unsafe YAML Deserialization (`yaml.load` / `yaml.unsafe_load`)"
+cwe = "CWE-502"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "PyYAML's `yaml.load()` without `SafeLoader` and `yaml.unsafe_load()` can instantiate arbitrary Python objects and execute code while parsing untrusted YAML."
+action = "Use `yaml.safe_load()` or pass `Loader=yaml.SafeLoader` explicitly."
+
+[rule_docs.PY-SSRF-001]
+title = "Potential Server-Side Request Forgery (SSRF)"
+cwe = "CWE-918"
+owasp = "OWASP A10:2021 Server-Side Request Forgery (SSRF)"
+why = "Sending outbound HTTP requests to unvalidated user-controlled URLs lets attackers probe cloud metadata services (`169.254.169.254`) or internal network hosts."
+action = "Parse URLs with `urlparse()`, enforce `https`, validate hostnames against an allowlist, and block private/loopback IP ranges via `ipaddress`."
+
 [rule_docs.JS-CRYPTO-001]
 title = "Broken Hash Algorithm in JS/TS (MD4 / MD5 / SHA-1)"
 cwe = "CWE-328"
@@ -461,6 +504,62 @@ cwe = "CWE-829"
 owasp = "OWASP A08:2021 Software & Data Integrity Failures"
 why = "Unpinned git dependencies or missing lockfiles make builds non-reproducible and expose applications to silent upstream drift."
 action = "Pin git dependencies to an immutable `rev` commit SHA and commit `Cargo.lock` for binaries/applications."
+
+[rule_docs.GO-CRYPTO-001]
+title = "Broken Cryptographic Hash in Go (`crypto/md5` / `crypto/sha1`)"
+cwe = "CWE-328"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "MD5 and SHA-1 suffer from practical collision attacks and must not be used for integrity verification, signatures, or passwords."
+action = "Use `crypto/sha256` or `golang.org/x/crypto/blake2b` for integrity, and `argon2.IDKey` or `bcrypt` for passwords."
+
+[rule_docs.GO-TLS-001]
+title = "TLS Verification Bypass in Go (`InsecureSkipVerify: true`)"
+cwe = "CWE-295"
+owasp = "OWASP A05:2021 Security Misconfiguration"
+why = "Setting `InsecureSkipVerify: true` in `tls.Config` disables certificate chain and hostname verification, enabling trivial MITM attacks."
+action = "Remove `InsecureSkipVerify: true` and configure a trusted `RootCAs` certificate pool."
+
+[rule_docs.GO-EXEC-001]
+title = "Shell Command Injection in Go (`exec.Command(\"sh\", \"-c\", ...)`)"
+cwe = "CWE-78"
+owasp = "OWASP A03:2021 Injection"
+why = "Interpolating dynamic strings into `exec.Command(\"sh\", \"-c\", cmd)` lets shell metacharacters execute arbitrary commands."
+action = "Invoke binaries directly with separate argument parameters (`exec.Command(bin, arg1, arg2)`)."
+
+[rule_docs.GO-SQL-001]
+title = "SQL Injection in Go (`fmt.Sprintf` / Concatenation)"
+cwe = "CWE-89"
+owasp = "OWASP A03:2021 Injection"
+why = "Building SQL statements with `fmt.Sprintf` or `+` in `db.Query`/`db.Exec` exposes the database to SQL injection."
+action = "Pass query parameters separately using placeholders (`db.Query(\"SELECT ... WHERE id = $1\", id)`)."
+
+[rule_docs.GO-PATH-001]
+title = "Unguarded `filepath.Join` Path Traversal in Go"
+cwe = "CWE-22"
+owasp = "OWASP A01:2021 Broken Access Control"
+why = "Untrusted segments containing `..` passed to `filepath.Join(base, name)` can escape `base` and read or overwrite arbitrary files."
+action = "Verify containment with `filepath.Rel(base, joined)`, use `os.OpenRoot`, or strip directory components via `filepath.Base()`."
+
+[rule_docs.GO-AUTH-004]
+title = "Timing-Unsafe Secret Comparison in Go (`==` / `!=`)"
+cwe = "CWE-208"
+owasp = "OWASP A02:2021 Cryptographic Failures"
+why = "Standard `==`/`!=` comparison on secrets, tokens, or HMAC digests leaks timing side-channels."
+action = "Use `subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1` or `hmac.Equal(a, b)`."
+
+[rule_docs.GO-CRED-001]
+title = "Hardcoded Secret Fallback in Go (`os.Getenv`)"
+cwe = "CWE-798"
+owasp = "OWASP A07:2021 Identification & Authentication Failures"
+why = "Falling back to a hardcoded secret string when `os.Getenv()` returns empty ships predictable credentials to production."
+action = "Fail closed with a startup error whenever required secret environment variables are unset."
+
+[rule_docs.GO-DEP-001]
+title = "Known Go Module Vulnerability (`govulncheck`)"
+cwe = "CWE-1104"
+owasp = "OWASP A06:2021 Vulnerable & Outdated Components"
+why = "Reachable CVEs in third-party Go modules can be exploited directly through your build."
+action = "Upgrade affected modules with `go get <module>@<fixed_version> && go mod tidy` and re-run `govulncheck ./...`."
 
 [posture_docs.POSTURE-ENV]
 title = "Keep `.env` Secrets Out of Git"

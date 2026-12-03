@@ -7,6 +7,7 @@ import pathlib
 import sys
 
 from ai_sec_gate import __version__
+from ai_sec_gate.config import load_config
 from ai_sec_gate.models import MaturityLevel, SecurityReport
 from ai_sec_gate.remote import RemoteTargetError, acquire_remote_target, is_remote_target
 from ai_sec_gate.reporter import format_all_rules, format_markdown_report, format_rule_explanation
@@ -72,6 +73,12 @@ def _format_text(report: SecurityReport) -> str:
             lines.append(f"  [{f.severity}] {f.rule_id} {f.path}:{f.line} — {f.message}")
             lines.append(f"      fix: {f.remediation}")
 
+    if report.suppressed_count:
+        lines.append("")
+        lines.append(
+            f"Suppressed: {report.suppressed_count} finding(s) via inline ignore, baseline, or .ai-sec-gate.toml."
+        )
+
     if report.probes:
         lines.append("")
         lines.append("Active hook probes:")
@@ -122,16 +129,26 @@ def build_parser() -> argparse.ArgumentParser:
     check_p.add_argument(
         "--max-snippets",
         type=int,
-        default=5,
+        default=None,
         metavar="N",
-        help="Maximum code snippets per rule in Markdown reports (default: 5; 0 = unlimited).",
+        help="Maximum code snippets per rule in Markdown reports (default: 5 or scan.max_snippets in .ai-sec-gate.toml; 0 = unlimited).",
     )
     check_p.add_argument(
         "--min-level",
         type=int,
         choices=(1, 2, 3, 4),
-        default=3,
-        help="Minimum required maturity level (default: 3).",
+        default=None,
+        help="Minimum required maturity level (default: 3 or scan.min_level in .ai-sec-gate.toml).",
+    )
+    check_p.add_argument(
+        "--baseline",
+        metavar="FILE",
+        help="JSON baseline file of accepted legacy findings; only new regressions are reported.",
+    )
+    check_p.add_argument(
+        "--write-baseline",
+        metavar="FILE",
+        help="Write current findings as a content-fingerprinted JSON baseline file to FILE.",
     )
     check_p.add_argument(
         "--with-deps-audit",
@@ -204,6 +221,11 @@ def main(argv: list[str] | None = None) -> int:
         print(explained)
         return 0
 
+    baseline_arg = pathlib.Path(args.baseline) if getattr(args, "baseline", None) else None
+    write_baseline_arg = pathlib.Path(args.write_baseline) if getattr(args, "write_baseline", None) else None
+    effective_min_level = args.min_level if getattr(args, "min_level", None) is not None else 3
+    effective_max_snippets = args.max_snippets if getattr(args, "max_snippets", None) is not None else 5
+
     raw_target = args.path
     if is_remote_target(raw_target):
         if args.command == "prove" or getattr(args, "prove", False):
@@ -215,18 +237,26 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         try:
             with acquire_remote_target(raw_target) as (scan_root, display_target):
+                scan_cfg = load_config(scan_root).get("scan", {})
+                if getattr(args, "min_level", None) is None and "min_level" in scan_cfg:
+                    effective_min_level = int(scan_cfg["min_level"])
+                if getattr(args, "max_snippets", None) is None and "max_snippets" in scan_cfg:
+                    effective_max_snippets = int(scan_cfg["max_snippets"])
                 report = evaluate_repository(
                     scan_root,
                     with_deps_audit=args.with_deps_audit,
                     with_clippy=args.with_clippy,
                     no_external_sast=args.no_external_sast,
                     run_probes=False,
+                    baseline_path=baseline_arg,
+                    write_baseline_path=write_baseline_arg,
                 )
                 report.target = display_target
         except RemoteTargetError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        min_ok = int(report.level) >= args.min_level and len(report.findings) == 0
+        min_ok = int(report.level) >= effective_min_level and len(report.findings) == 0
+        args.max_snippets = effective_max_snippets
         _write_sidecar_outputs(report, args)
     else:
         target = pathlib.Path(raw_target)
@@ -241,15 +271,23 @@ def main(argv: list[str] | None = None) -> int:
             report = evaluate_repository(target, run_probes=True)
             min_ok = bool(report.probes) and all(p.blocked for p in report.probes) and len(report.findings) == 0
         else:
+            scan_cfg = load_config(target.resolve()).get("scan", {})
+            if getattr(args, "min_level", None) is None and "min_level" in scan_cfg:
+                effective_min_level = int(scan_cfg["min_level"])
+            if getattr(args, "max_snippets", None) is None and "max_snippets" in scan_cfg:
+                effective_max_snippets = int(scan_cfg["max_snippets"])
             report = evaluate_repository(
                 target,
                 with_deps_audit=args.with_deps_audit,
                 with_clippy=args.with_clippy,
                 no_external_sast=args.no_external_sast,
                 run_probes=args.prove,
+                baseline_path=baseline_arg,
+                write_baseline_path=write_baseline_arg,
             )
             probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
-            min_ok = int(report.level) >= args.min_level and len(report.findings) == 0 and probes_ok
+            min_ok = int(report.level) >= effective_min_level and len(report.findings) == 0 and probes_ok
+            args.max_snippets = effective_max_snippets
             _write_sidecar_outputs(report, args)
 
     if args.format == "json":
@@ -263,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
             format_markdown_report(
                 report,
                 tool_version=__version__,
-                max_snippets_per_rule=getattr(args, "max_snippets", 5),
+                max_snippets_per_rule=effective_max_snippets,
             )
         )
     else:

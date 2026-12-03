@@ -117,6 +117,8 @@ def _fence_lang(finding: Finding) -> str:
         return "rust"
     if ext == ".py":
         return "python"
+    if ext == ".go":
+        return "go"
     if ext in (".ts", ".tsx"):
         return "typescript"
     if ext in (".js", ".jsx", ".mjs", ".cjs"):
@@ -216,6 +218,10 @@ def format_markdown_report(
         f"| **Posture Checks** | **{posture_passed} / {len(report.posture)}** passed |",
         f"| **Scope Scanned** | **{total_files:,}** files across {', '.join(f'`{a.language}` ({a.files_scanned:,})' for a in detected_adapters) or 'none'} |",
     ]
+    if report.suppressed_count:
+        lines.append(
+            f"| **Suppressed Findings** | **{report.suppressed_count}** (via inline ignore, baseline, or `.ai-sec-gate.toml`) |"
+        )
     if report.probes:
         blocked = sum(1 for p in report.probes if p.blocked)
         lines.append(f"| **Active Hook Probes (`--prove`)** | **{blocked} / {len(report.probes)}** blocked |")
@@ -374,6 +380,8 @@ def format_markdown_report(
                         native_cmds.append("`cargo audit` (Rust)")
                     if "javascript" in detected_langs:
                         native_cmds.append("`npm audit --audit-level=high` (JS/TS)")
+                    if "go" in detected_langs:
+                        native_cmds.append("`govulncheck ./...` (Go)")
                     if native_cmds:
                         fix_text = (
                             f"Native CLI alternative for this repo: {', '.join(native_cmds)}.\n\n"
@@ -388,6 +396,10 @@ def format_markdown_report(
                     ]
                 )
 
+    if report.suppressed_count:
+        lines.append(
+            f"| **Suppressed Findings** | **{report.suppressed_count}** (via inline ignore, baseline, or `.ai-sec-gate.toml`) |"
+        )
     if report.probes:
         lines.extend(
             [
