@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-sec-gate"
-version = "0.9.0"
-description = "Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helpers, and active hook prover."
+version = "1.0.0"
+description = "Zero-dependency security posture verifier, semantic OWASP/AI-surface analyzer (Python/JS/TS/Rust/Go), behavioral KDF test helpers, and active hook prover."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
@@ -16,14 +16,16 @@ dependencies = []
 keywords = [
     "security",
     "sast",
+    "owasp",
     "ast",
     "pre-commit",
     "cryptography",
     "kdf",
     "ai-agents",
+    "sarif",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",

@@ -52,7 +52,7 @@ inputs:
     required: false
     default: "true"
   version:
-    description: Optional PyPI version pin for ai-sec-gate (e.g. 0.9.0). Use 'local' to run from the action checkout.
+    description: Optional PyPI version pin for ai-sec-gate (e.g. 1.0.0). Use 'local' to run from the action checkout.
     required: false
     default: ""
 

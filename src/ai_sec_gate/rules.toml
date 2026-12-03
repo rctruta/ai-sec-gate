@@ -588,7 +588,7 @@ why = "Baseline linters catch syntax/style issues but miss security anti-pattern
 fix = """Enable language security lints (`ruff` Bandit `S` for Python, `clippy` for Rust, `eslint` security for JS/TS, `golangci-lint`/`gosec` for Go) or wire the `ai-sec-gate` pre-commit hook:
 ```yaml
 - repo: https://github.com/rctruta/ai-sec-gate
-  rev: v0.9.0
+  rev: v1.0.0
   hooks:
     - id: ai-sec-gate
 ```"""
@@ -619,5 +619,5 @@ fix = """Run `ai-sec-gate` with `with-deps-audit: "true"` (or your ecosystem's n
 ```
 To pin a newer release tag, resolve its 40-char commit SHA first:
 ```bash
-git ls-remote https://github.com/rctruta/ai-sec-gate refs/tags/v0.9.0
+git ls-remote https://github.com/rctruta/ai-sec-gate refs/tags/v1.0.0
 ```"""

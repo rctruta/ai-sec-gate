@@ -57,7 +57,7 @@ Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v0.9.0  # or 40-char commit SHA
+    rev: v1.0.0  # or 40-char commit SHA
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -70,7 +70,7 @@ Drop `ai-sec-gate` into any GitHub Actions workflow in one step, optionally uplo
 
 ```yaml
 - name: Run ai-sec-gate
-  uses: rctruta/ai-sec-gate@fcc60cfca2dacfff6f163dc5638dffff81e8b3ba # v0.9.0
+  uses: rctruta/ai-sec-gate@fcc60cfca2dacfff6f163dc5638dffff81e8b3ba # v0.9.0 (or pin latest v1.0.0 SHA below)
   with:
     min-level: "3"            # set to "4" with prove: "true" and with-deps-audit: "true"
     sarif-file: ai-sec-gate.sarif
@@ -82,7 +82,7 @@ Drop `ai-sec-gate` into any GitHub Actions workflow in one step, optionally uplo
     sarif_file: ai-sec-gate.sarif
 ```
 
-> Resolve the latest release SHA anytime via `git ls-remote https://github.com/rctruta/ai-sec-gate refs/tags/v0.9.0`.
+> Resolve the latest release SHA anytime via `git ls-remote https://github.com/rctruta/ai-sec-gate refs/tags/v1.0.0`.
 
 ### 3. CI Level-4 verification & live Shields badge via `uvx`
 
@@ -92,7 +92,7 @@ uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
   --badge /tmp/sec-posture.json --sarif /tmp/ai-sec-gate.sarif
 
 # Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v0.9.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+uvx --from git+https://github.com/rctruta/ai-sec-gate@v1.0.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 4. Developing `ai-sec-gate` from Source
