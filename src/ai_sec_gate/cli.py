@@ -8,6 +8,7 @@ import sys
 
 from ai_sec_gate import __version__
 from ai_sec_gate.models import MaturityLevel, SecurityReport
+from ai_sec_gate.remote import RemoteTargetError, acquire_remote_target, is_remote_target
 from ai_sec_gate.runner import evaluate_repository
 
 
@@ -26,7 +27,7 @@ def _format_text(report: SecurityReport) -> str:
         f"ai-sec-gate report: {report.target}",
         f"Maturity: Level {int(report.level)} ({report.level.name})",
     ]
-    ancestor_git = _find_ancestor_git_root(pathlib.Path(report.target))
+    ancestor_git = None if is_remote_target(report.target) else _find_ancestor_git_root(pathlib.Path(report.target))
     if ancestor_git is not None:
         lines.append(
             f"  note: target is a subdirectory of git repo {ancestor_git}; "
@@ -90,7 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     check_p = sub.add_parser("check", help="Scan code, evaluate security posture, and compute Level 1-4 score.")
-    check_p.add_argument("path", nargs="?", default=".", help="Target repository path (default: current directory).")
+    check_p.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Target local directory, HTTPS Git URL, 'github:owner/repo[@ref]', or 'pypi:<package>[==ver]'.",
+    )
     check_p.add_argument(
         "--format",
         choices=("text", "json", "shields", "sarif"),
@@ -150,37 +156,69 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(args_list)
 
-    target = pathlib.Path(args.path)
-    if not target.exists():
-        print(f"Error: target path '{target}' does not exist.", file=sys.stderr)
-        return 2
-    if not target.is_dir():
-        print(f"Error: target path '{target}' is not a directory.", file=sys.stderr)
-        return 2
-
-    if args.command == "prove":
-        report = evaluate_repository(target, run_probes=True)
-        min_ok = bool(report.probes) and all(p.blocked for p in report.probes) and len(report.findings) == 0
-    else:
-        report = evaluate_repository(
-            target,
-            with_deps_audit=args.with_deps_audit,
-            with_clippy=args.with_clippy,
-            no_external_sast=args.no_external_sast,
-            run_probes=args.prove,
-        )
-        probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
-        min_ok = int(report.level) >= args.min_level and len(report.findings) == 0 and probes_ok
-
+    raw_target = args.path
+    if is_remote_target(raw_target):
+        if args.command == "prove" or getattr(args, "prove", False):
+            print(
+                "Error: refusing to run --prove against a remote target; clone and inspect "
+                "untrusted git hooks manually before executing them.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            with acquire_remote_target(raw_target) as (scan_root, display_target):
+                report = evaluate_repository(
+                    scan_root,
+                    with_deps_audit=args.with_deps_audit,
+                    with_clippy=args.with_clippy,
+                    no_external_sast=args.no_external_sast,
+                    run_probes=False,
+                )
+                report.target = display_target
+        except RemoteTargetError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        min_ok = int(report.level) >= args.min_level and len(report.findings) == 0
         if args.badge:
             badge_path = pathlib.Path(args.badge)
             badge_path.parent.mkdir(parents=True, exist_ok=True)
             badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
-
         if args.sarif:
             sarif_path = pathlib.Path(args.sarif)
             sarif_path.parent.mkdir(parents=True, exist_ok=True)
             sarif_path.write_text(json.dumps(report.to_sarif(__version__), indent=2) + "\n", encoding="utf-8")
+    else:
+        target = pathlib.Path(raw_target)
+        if not target.exists():
+            print(f"Error: target path '{raw_target}' does not exist.", file=sys.stderr)
+            return 2
+        if not target.is_dir():
+            print(f"Error: target path '{raw_target}' is not a directory.", file=sys.stderr)
+            return 2
+
+        if args.command == "prove":
+            report = evaluate_repository(target, run_probes=True)
+            min_ok = bool(report.probes) and all(p.blocked for p in report.probes) and len(report.findings) == 0
+        else:
+            report = evaluate_repository(
+                target,
+                with_deps_audit=args.with_deps_audit,
+                with_clippy=args.with_clippy,
+                no_external_sast=args.no_external_sast,
+                run_probes=args.prove,
+            )
+            probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
+            min_ok = int(report.level) >= args.min_level and len(report.findings) == 0 and probes_ok
+
+            if args.badge:
+                badge_path = pathlib.Path(args.badge)
+                badge_path.parent.mkdir(parents=True, exist_ok=True)
+                badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
+
+            if args.sarif:
+                sarif_path = pathlib.Path(args.sarif)
+                sarif_path.parent.mkdir(parents=True, exist_ok=True)
+                sarif_path.write_text(json.dumps(report.to_sarif(__version__), indent=2) + "\n", encoding="utf-8")
 
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
