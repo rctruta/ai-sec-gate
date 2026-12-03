@@ -988,8 +988,10 @@ unsafe impl Send for BadWrapper {}
     assert len(rs_unsafe) == 2, f"Expected 2 RS-UNSAFE-001 (bad_block + BadWrapper), got: {rs_unsafe}"
     assert all(f.path == "src/lib.rs" for f in rs_unsafe)
 
-    # 2. POSTURE-ENV severity split: missing .gitignore entry caps at LEVEL_2_NAIVE,
-    #    whereas tracked .env still hard-caps at LEVEL_1_BROKEN.
+    # 2. POSTURE-ENV 4-state split:
+    #    - No .env / no dotenv usage -> PASS (N/A), does not block Level 3
+    #    - Dotenv usage detected (.env.example / dotenv dep / untracked .env) without .gitignore -> FAIL (L3)
+    #    - Tracked .env in git -> FAIL (L1), hard-caps at LEVEL_1_BROKEN.
     env_unignored = tmp_path / "env_unignored"
     env_unignored.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=env_unignored, check=True)
@@ -998,10 +1000,18 @@ unsafe impl Send for BadWrapper {}
     (env_unignored / "src").mkdir()
     (env_unignored / "src" / "lib.rs").write_text("pub fn ok() -> u8 { 1 }\n", encoding="utf-8")
 
+    rep_no_dotenv = evaluate_repository(env_unignored, no_external_sast=True)
+    env_na = next(c for c in rep_no_dotenv.posture if c.check_id == "POSTURE-ENV")
+    assert env_na.passed
+    assert env_na.detail.startswith("N/A")
+
+    # Adding .env.example (dotenv signal) without .env in .gitignore -> FAIL (L3), caps at LEVEL_2_NAIVE
+    (env_unignored / ".env.example").write_text("API_KEY=\n", encoding="utf-8")
     rep_unignored = evaluate_repository(env_unignored, no_external_sast=True)
     env_check = next(c for c in rep_unignored.posture if c.check_id == "POSTURE-ENV")
     assert not env_check.passed
     assert env_check.required_for_level == 3
+    assert ".env.example" in env_check.detail
     assert rep_unignored.level == MaturityLevel.LEVEL_2_NAIVE
 
     # Now track a .env file in git -> hard-caps at LEVEL_1_BROKEN
@@ -1784,3 +1794,62 @@ def test_v090_false_positive_guards_ast_md5_and_os_walk(tmp_path: pathlib.Path) 
     assert len(rs_rep.findings) == 1
     assert rs_rep.findings[0].rule_id == "RS-UNSAFE-001"
     assert rs_rep.findings[0].line == 9
+
+
+def test_posture_env_na_and_dep_audit_sota_ux(tmp_path: pathlib.Path, capsys) -> None:
+    """POSTURE-ENV passes as N/A when no dotenv is used, detects manifest dotenv deps, and POSTURE-DEP-AUDIT has real pinned SHA + ecosystem UX."""
+    # 1. Pure Python repo without .env / dotenv -> POSTURE-ENV is N/A, report shows real pinned SHA (no placeholder) & uvx pip-audit
+    py_repo = tmp_path / "pure_py"
+    py_repo.mkdir()
+    (py_repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    (py_repo / "pyproject.toml").write_text('[project]\nname = "pure"\nversion = "0.1.0"\n', encoding="utf-8")
+    (py_repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+
+    md_path = tmp_path / "pure.md"
+    main(["check", str(py_repo), "--no-external-sast", "--report", str(md_path)])
+    md = md_path.read_text(encoding="utf-8")
+    assert "| **N/A** | `POSTURE-ENV` |" in md
+    assert "<40-char-commit-sha>" not in md
+    assert "git ls-remote" in md
+    assert "`uvx pip-audit` (Python)" in md
+
+    # 2. Adding python-dotenv to pyproject.toml without .env in .gitignore -> POSTURE-ENV fails (L3)
+    (py_repo / "pyproject.toml").write_text(
+        '[project]\nname = "pure"\nversion = "0.1.0"\ndependencies = ["python-dotenv>=1.0"]\n',
+        encoding="utf-8",
+    )
+    rep_dotenv = evaluate_repository(py_repo, no_external_sast=True)
+    env_p = next(c for c in rep_dotenv.posture if c.check_id == "POSTURE-ENV")
+    assert not env_p.passed
+    assert env_p.required_for_level == 3
+    assert "python-dotenv" in env_p.detail
+
+    # 3. GitHub Action `with-deps-audit: "true"` passes POSTURE-DEP-AUDIT, and Go .golangci.yml + govulncheck pass SAST & DEP-AUDIT
+    go_repo = tmp_path / "go_repo"
+    (go_repo / ".github" / "workflows").mkdir(parents=True)
+    (go_repo / "go.mod").write_text("module example.com/demo\n\ngo 1.23\n", encoding="utf-8")
+    (go_repo / ".golangci.yml").write_text("linters:\n  enable:\n    - gosec\n", encoding="utf-8")
+    (go_repo / ".github" / "workflows" / "ci.yml").write_text(
+        "name: ci\non: push\njobs:\n  audit:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - uses: rctruta/ai-sec-gate@fcc60cfca2dacfff6f163dc5638dffff81e8b3ba # v0.9.0\n"
+        "        with:\n"
+        '          with-deps-audit: "true"\n',
+        encoding="utf-8",
+    )
+    rep_go = evaluate_repository(go_repo, no_external_sast=True)
+    pmap = {c.check_id: c.passed for c in rep_go.posture}
+    assert pmap["POSTURE-ENV"] is True
+    assert pmap["POSTURE-SAST"] is True
+    assert pmap["POSTURE-CI-SHA"] is True
+    assert pmap["POSTURE-DEP-AUDIT"] is True
+
+    # 4. explain POSTURE-DEP-AUDIT and POSTURE-CI-SHA contain concrete SHA lookup commands, zero placeholders
+    capsys.readouterr()
+    assert main(["explain", "POSTURE-DEP-AUDIT"]) == 0
+    dep_out = capsys.readouterr().out
+    assert "<40-char-commit-sha>" not in dep_out
+    assert "git ls-remote" in dep_out
+
+    assert main(["explain", "POSTURE-CI-SHA"]) == 0
+    sha_out = capsys.readouterr().out
+    assert "gh api repos/" in sha_out
