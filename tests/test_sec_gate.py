@@ -1024,13 +1024,19 @@ unsafe impl Send for BadWrapper {}
 
 
 def test_cli_ux_subdirectory_hint_non_dir_error_and_level2_tips(tmp_path: pathlib.Path, capsys) -> None:
-    # 1. Passing a file instead of a directory returns exit code 2 with clear error.
+    # 1. Passing a clean single file to `check` runs targeted single-file scan (exit 0),
+    #    whereas passing a single file to `prove` still returns exit code 2.
     f = tmp_path / "single.py"
     f.write_text("x = 1\n", encoding="utf-8")
-    rc_file = main(["check", str(f)])
-    err_file = capsys.readouterr().err
-    assert rc_file == 2
-    assert "not a directory" in err_file
+    rc_file = main(["check", str(f), "--no-external-sast"])
+    out_file = capsys.readouterr().out
+    assert rc_file == 0
+    assert "Targeted check (single file): PASS" in out_file
+
+    rc_prove_file = main(["prove", str(f)])
+    err_prove = capsys.readouterr().err
+    assert rc_prove_file == 2
+    assert "not a directory" in err_prove
 
     # 2. Running inside a subdirectory of a git repo prints an ancestor git-root note.
     repo = tmp_path / "myrepo"

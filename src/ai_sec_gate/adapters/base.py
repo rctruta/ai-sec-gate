@@ -62,6 +62,17 @@ class LanguageAdapter(abc.ABC):
     ) -> AdapterResult:
         """Scan files and (optionally) dependencies/linters for this language."""
 
+    def scan_file(
+        self,
+        root: pathlib.Path,
+        file_path: pathlib.Path,
+        cfg: dict[str, Any],
+        *,
+        no_external_sast: bool = False,
+    ) -> AdapterResult | None:
+        """Scan a single file if applicable to this adapter, or return None."""
+        return None
+
 
 def _is_ignored_dir_name(name: str, ignore_dirs: set[str], full_path: pathlib.Path | None = None) -> bool:
     if name in ignore_dirs:

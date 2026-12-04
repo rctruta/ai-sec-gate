@@ -147,6 +147,59 @@ def compute_maturity(
     return MaturityLevel.LEVEL_3_HARDENED
 
 
+def _find_enclosing_git_root(directory: pathlib.Path) -> pathlib.Path | None:
+    resolved = directory.resolve()
+    if (resolved / ".git").exists():
+        return resolved
+    for parent in resolved.parents:
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def normalize_rule_filters(raw_items: list[str] | None) -> list[str]:
+    """Normalize `--rule` values (supports comma-separated lists and repeated flags)."""
+    if not raw_items:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        for tok in raw.split(","):
+            key = tok.strip().upper()
+            if key and key not in seen:
+                out.append(key)
+                seen.add(key)
+    return out
+
+
+def _adapters_for_rule_filters(rule_filters: list[str]) -> set[str] | None:
+    """Map rule filters to the minimal set of language adapters needed, or None for all."""
+    if not rule_filters or "ALL" in rule_filters:
+        return None
+    needed: set[str] = set()
+    for rf in rule_filters:
+        if rf.startswith(("PY-", "RUFF-")) or rf in ("PY", "PYTHON", "RUFF"):
+            needed.add("python")
+        elif rf.startswith("JS-") or rf in ("JS", "JAVASCRIPT"):
+            needed.add("javascript")
+        elif rf.startswith("RS-") or rf in ("RS", "RUST"):
+            needed.add("rust")
+        elif rf.startswith("GO-") or rf == "GO":
+            needed.add("go")
+        elif rf.startswith(("SEC-", "MCP-")) or rf in ("SEC", "MCP", "AGENT"):
+            needed.add("agent-surface")
+        else:
+            return None
+    return needed
+
+
+def _rule_matches_filters(rule_id: str, rule_filters: list[str]) -> bool:
+    if not rule_filters or "ALL" in rule_filters:
+        return True
+    rid = rule_id.upper()
+    return any(rid == f or rid.startswith(f + "-") for f in rule_filters)
+
+
 def evaluate_repository(
     target: pathlib.Path,
     *,
@@ -156,24 +209,63 @@ def evaluate_repository(
     run_probes: bool = False,
     baseline_path: pathlib.Path | None = None,
     write_baseline_path: pathlib.Path | None = None,
+    only_rules: list[str] | None = None,
+    only_posture: list[str] | None = None,
 ) -> SecurityReport:
-    root = target.resolve()
+    resolved_target = target.resolve()
+    is_single_file = resolved_target.is_file()
+    rule_filters = normalize_rule_filters(only_rules)
+    posture_filters = set(only_posture) if only_posture else None
+
+    if is_single_file:
+        root = _find_enclosing_git_root(resolved_target.parent) or resolved_target.parent
+    else:
+        root = resolved_target
+
     cfg = load_config(root)
-    posture = evaluate_posture(root, cfg)
     l1_rules = set(cfg["posture"].get("level_1_rules", []))
 
+    # Determine which phases run in full vs targeted mode
+    run_posture = (
+        posture_filters is not None
+        or (not is_single_file and not rule_filters)
+    )
+    run_code = (
+        bool(rule_filters)
+        or posture_filters is None
+    )
+
+    posture = evaluate_posture(root, cfg, only=posture_filters) if run_posture else []
+
     adapter_results: list[AdapterResult] = []
-    for adapter in get_adapters():
-        if adapter.detect(root):
-            adapter_results.append(
-                adapter.scan(
+    if run_code:
+        allowed_langs = _adapters_for_rule_filters(rule_filters)
+        for adapter in get_adapters():
+            if allowed_langs is not None and adapter.language not in allowed_langs:
+                continue
+            if is_single_file:
+                res = adapter.scan_file(
                     root,
+                    resolved_target,
                     cfg,
-                    with_deps_audit=with_deps_audit,
-                    with_clippy=with_clippy,
                     no_external_sast=no_external_sast,
                 )
-            )
+                if res is not None:
+                    adapter_results.append(res)
+            elif adapter.detect(root):
+                adapter_results.append(
+                    adapter.scan(
+                        root,
+                        cfg,
+                        with_deps_audit=with_deps_audit,
+                        with_clippy=with_clippy,
+                        no_external_sast=no_external_sast,
+                    )
+                )
+
+    if rule_filters:
+        for res in adapter_results:
+            res.findings = [f for f in res.findings if _rule_matches_filters(f.rule_id, rule_filters)]
 
     _apply_path_context(root, adapter_results, cfg)
     suppressed_count, pre_baseline_findings = apply_filters_and_suppressions(
@@ -186,7 +278,7 @@ def evaluate_repository(
         write_baseline_file(write_baseline_path, root, pre_baseline_findings)
 
     _enrich_snippets(root, adapter_results)
-    probes = run_active_probes(root, cfg) if run_probes else []
+    probes = run_active_probes(root, cfg) if (run_probes and not is_single_file) else []
 
     all_findings: list[Finding] = []
     for res in adapter_results:
@@ -194,7 +286,7 @@ def evaluate_repository(
 
     level = compute_maturity(all_findings, posture, probes, level_1_rules=l1_rules)
     return SecurityReport(
-        target=str(root),
+        target=str(resolved_target),
         level=level,
         posture=posture,
         adapters=adapter_results,

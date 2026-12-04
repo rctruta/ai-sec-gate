@@ -366,3 +366,19 @@ class GoAdapter(LanguageAdapter):
             findings=findings,
             notes=notes,
         )
+
+    def scan_file(
+        self,
+        root: pathlib.Path,
+        file_path: pathlib.Path,
+        cfg: dict[str, Any],
+        *,
+        no_external_sast: bool = False,
+    ) -> AdapterResult | None:
+        if file_path.suffix.lower() != ".go":
+            return None
+        rel = file_path.relative_to(root).as_posix()
+        result = AdapterResult(language=self.language, detected=True, files_scanned=1)
+        if not _is_go_non_prod_path(rel):
+            result.findings.extend(_scan_go_file(file_path, rel, cfg))
+        return result

@@ -203,6 +203,37 @@ class AgentSurfaceAdapter(LanguageAdapter):
 
         return result
 
+    def scan_file(
+        self,
+        root: pathlib.Path,
+        file_path: pathlib.Path,
+        cfg: dict[str, Any],
+        *,
+        no_external_sast: bool = False,
+    ) -> AdapterResult | None:
+        agent_cfg = cfg["agent_surface"]
+        instr_names = {name.lower() for name in agent_cfg["instruction_files"]}
+        mcp_names = set(agent_cfg["mcp_config_names"])
+        fname = file_path.name
+        rel = file_path.relative_to(root).as_posix()
+        rel_lower = rel.lower()
+
+        is_instr = (
+            fname.lower() in instr_names
+            or rel_lower in instr_names
+            or rel_lower.startswith((".cursor/rules/", ".windsurf/rules/", ".github/instructions/"))
+        )
+        is_unicode = is_instr or fname.endswith(UNICODE_SCAN_SUFFIXES)
+        is_mcp = fname in mcp_names or rel in MCP_CONFIG_REL_PATHS
+        if not (is_unicode or is_mcp):
+            return None
+        result = AdapterResult(language=self.language, detected=True, files_scanned=1)
+        if is_unicode:
+            result.findings.extend(self._scan_unicode_file(root, file_path, is_instruction_file=is_instr))
+        if is_mcp:
+            result.findings.extend(self._scan_mcp_config(root, file_path, agent_cfg))
+        return result
+
     def _scan_unicode_file(
         self,
         root: pathlib.Path,

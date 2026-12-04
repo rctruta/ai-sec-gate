@@ -27,6 +27,11 @@ uvx ai-sec-gate check github:owner/repo@main
 uvx ai-sec-gate check pypi:some-package
 uvx ai-sec-gate check pypi:some-package==1.2.3
 
+# Scan a single file or verify a specific rule / posture check in milliseconds (ideal for OSS fixes)
+uvx ai-sec-gate check path/to/file.rs --rule RS-UNSAFE-001
+uvx ai-sec-gate check datafusion/physical-expr-common --rule RS-UNSAFE-001
+uvx ai-sec-gate check . --posture POSTURE-CI-SHA,POSTURE-DEP-AUDIT
+
 # Generate an owner-ready Markdown audit report (code snippets, crate/file hotspots, & copy-paste fixes)
 uvx ai-sec-gate check https://github.com/owner/repo --report audit-report.md
 

@@ -12,16 +12,59 @@ from ai_sec_gate.models import PostureCheck
 
 USES_RE = re.compile(r"^[ \t]*+(?:-[ \t]*+)?uses:[ \t]*+([^\s#]+)", re.MULTILINE)
 
+POSTURE_CHECK_IDS: tuple[str, ...] = (
+    "POSTURE-ENV",
+    "POSTURE-SECRETS",
+    "POSTURE-SAST",
+    "POSTURE-CI-SHA",
+    "POSTURE-DEP-AUDIT",
+)
 
-def evaluate_posture(root: pathlib.Path, cfg: dict[str, Any]) -> list[PostureCheck]:
+
+def normalize_posture_filters(raw_items: list[str]) -> tuple[list[str], list[str]]:
+    """Normalize `--posture` values (accepts full IDs, short names like `CI-SHA`, or `all`).
+
+    Returns `(valid_ids, unknown_tokens)`.
+    """
+    valid: list[str] = []
+    unknown: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        for tok in raw.split(","):
+            key = tok.strip().upper()
+            if not key:
+                continue
+            if key == "ALL":
+                for cid in POSTURE_CHECK_IDS:
+                    if cid not in seen:
+                        valid.append(cid)
+                        seen.add(cid)
+                continue
+            cand = key if key.startswith("POSTURE-") else f"POSTURE-{key}"
+            if cand in POSTURE_CHECK_IDS:
+                if cand not in seen:
+                    valid.append(cand)
+                    seen.add(cand)
+            else:
+                unknown.append(tok.strip())
+    return valid, unknown
+
+
+def evaluate_posture(
+    root: pathlib.Path,
+    cfg: dict[str, Any],
+    *,
+    only: set[str] | None = None,
+) -> list[PostureCheck]:
     sha_len = int(cfg["posture"]["sha_pin_length"])
-    return [
-        _check_env_hygiene(root),
-        _check_secret_scanning(root),
-        _check_sast_configured(root),
-        _check_ci_sha_pinning(root, sha_len),
-        _check_ci_dep_audit(root),
-    ]
+    checks = (
+        ("POSTURE-ENV", lambda: _check_env_hygiene(root)),
+        ("POSTURE-SECRETS", lambda: _check_secret_scanning(root)),
+        ("POSTURE-SAST", lambda: _check_sast_configured(root)),
+        ("POSTURE-CI-SHA", lambda: _check_ci_sha_pinning(root, sha_len)),
+        ("POSTURE-DEP-AUDIT", lambda: _check_ci_dep_audit(root)),
+    )
+    return [fn() for cid, fn in checks if only is None or cid in only]
 
 
 _DOTENV_MANIFEST_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (

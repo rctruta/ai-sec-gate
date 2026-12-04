@@ -295,6 +295,44 @@ class JavaScriptAdapter(LanguageAdapter):
             self._run_js_audit(root, result)
         return result
 
+    def scan_file(
+        self,
+        root: pathlib.Path,
+        file_path: pathlib.Path,
+        cfg: dict[str, Any],
+        *,
+        no_external_sast: bool = False,
+    ) -> AdapterResult | None:
+        js_suffixes = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
+        if file_path.name == "package.json":
+            result = AdapterResult(language=self.language, detected=True, files_scanned=1)
+            if _package_json_has_dependencies(file_path) and not _has_lockfile_in_ancestors(file_path.parent, root):
+                rel_pkg = file_path.relative_to(root).as_posix()
+                result.findings.append(
+                    Finding(
+                        rule_id="JS-SUPPLY-001",
+                        severity="MEDIUM",
+                        language=self.language,
+                        path=rel_pkg,
+                        line=1,
+                        message=f"No dependency lockfile committed alongside {rel_pkg}.",
+                        remediation="Commit package-lock.json (or pnpm-lock.yaml / yarn.lock) to pin transitive dependencies.",
+                    )
+                )
+            return result
+        if not file_path.name.endswith(js_suffixes):
+            return None
+        rel = file_path.relative_to(root).as_posix()
+        result = AdapterResult(language=self.language, detected=True, files_scanned=1)
+        if _is_js_test_or_minified(rel, file_path.name):
+            return result
+        try:
+            raw = file_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return result
+        result.findings.extend(self._scan_js_source(rel, raw, cfg))
+        return result
+
     def _scan_js_source(self, rel: str, raw: str, cfg: dict[str, Any]) -> list[Finding]:
         findings: list[Finding] = []
         crypto_cfg = cfg["crypto"]
