@@ -9,23 +9,26 @@ import re
 from typing import Any
 
 from ai_sec_gate.models import AdapterResult, Finding
+from ai_sec_gate.safety import (
+    MAX_CONFIG_FILE_BYTES,
+    MAX_SOURCE_FILE_BYTES,
+    is_confined_regular_file,
+    safe_read_text,
+)
 
 INLINE_IGNORE_RE = re.compile(
     r"(?:#|//)\s*+ai-sec-gate\s*+:\s*+ignore\s*+\[\s*+([A-Za-z0-9_,\-\s]{3,160}+)\s*+\]",
     re.IGNORECASE,
 )
+_COLLAPSE_STARS_RE = re.compile(r"\*++")
+_MAX_EXCLUDE_PATTERN_LEN = 256
+_MAX_EXCLUDE_WILDCARDS = 6
 
 
 def _read_lines(root: pathlib.Path, rel_path: str, cache: dict[str, list[str] | None]) -> list[str] | None:
     if rel_path not in cache:
-        full = (root / rel_path).resolve()
-        try:
-            if not full.is_relative_to(root) or not full.is_file():
-                cache[rel_path] = None
-            else:
-                cache[rel_path] = full.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except OSError:
-            cache[rel_path] = None
+        text = safe_read_text(root / rel_path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+        cache[rel_path] = text.splitlines() if text is not None else None
     return cache[rel_path]
 
 
@@ -77,10 +80,31 @@ def finding_fingerprint(
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-def load_baseline_fingerprints(baseline_path: pathlib.Path) -> set[str]:
-    """Load baseline fingerprints from a JSON baseline file."""
-    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+def load_baseline_fingerprints(
+    baseline_path: pathlib.Path,
+    *,
+    root: pathlib.Path | None = None,
+    allow_symlinks: bool = False,
+) -> set[str]:
+    """Load baseline fingerprints from a bounded JSON baseline file."""
+    raw = safe_read_text(
+        baseline_path,
+        root=root,
+        max_bytes=MAX_CONFIG_FILE_BYTES,
+        errors="strict",
+        allow_symlinks=allow_symlinks,
+    )
+    if raw is None:
+        return set()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(data, dict):
+        return set()
     entries = data.get("entries", [])
+    if not isinstance(entries, list):
+        return set()
     return {str(e["fingerprint"]) for e in entries if isinstance(e, dict) and e.get("fingerprint")}
 
 
@@ -119,13 +143,17 @@ def _matches_exclude(rel_path: str, patterns: list[str]) -> bool:
     norm = rel_path.replace("\\", "/").lstrip("./")
     for pat in patterns:
         clean = pat.strip().replace("\\", "/").lstrip("./")
-        if not clean:
+        if not clean or len(clean) > _MAX_EXCLUDE_PATTERN_LEN:
             continue
         if clean.endswith("/") and norm.startswith(clean):
             return True
         if norm == clean or norm.startswith(clean + "/"):
             return True
-        if fnmatch.fnmatch(norm, clean):
+        # Collapse consecutive stars and bound wildcard count to prevent fnmatch backtracking DoS.
+        collapsed = _COLLAPSE_STARS_RE.sub("*", clean)
+        if collapsed.count("*") > _MAX_EXCLUDE_WILDCARDS:
+            continue
+        if fnmatch.fnmatch(norm, collapsed):
             return True
     return False
 
@@ -145,15 +173,14 @@ def apply_filters_and_suppressions(
     exclude_patterns = [str(p) for p in scan_cfg.get("exclude", [])]
     disabled_rules = {str(r).strip().upper() for r in scan_cfg.get("disable_rules", [])}
 
-    effective_baseline = baseline_path
-    if effective_baseline is None and scan_cfg.get("baseline"):
-        cand = (root / str(scan_cfg["baseline"])).resolve()
-        if cand.is_file():
-            effective_baseline = cand
-
     baseline_fps: set[str] = set()
-    if effective_baseline is not None and effective_baseline.is_file():
-        baseline_fps = load_baseline_fingerprints(effective_baseline)
+    if baseline_path is not None:
+        if baseline_path.is_file():
+            baseline_fps = load_baseline_fingerprints(baseline_path, root=None, allow_symlinks=True)
+    elif scan_cfg.get("baseline"):
+        cand = root / str(scan_cfg["baseline"])
+        if is_confined_regular_file(root, cand, allow_symlinks=False):
+            baseline_fps = load_baseline_fingerprints(cand, root=root, allow_symlinks=False)
 
     file_cache: dict[str, list[str] | None] = {}
     suppressed = 0

@@ -95,9 +95,17 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        if [[ ! "$INPUT_MIN_LEVEL" =~ ^[1-4]$ ]]; then
+          echo "Error: invalid min-level '$INPUT_MIN_LEVEL' (expected 1-4)." >&2
+          exit 2
+        fi
         if [ "$INPUT_VERSION" = "local" ]; then
           runner=(uvx --from "$ACTION_PATH" ai-sec-gate)
         elif [ -n "$INPUT_VERSION" ]; then
+          if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9._+-]*)?$ ]]; then
+            echo "Error: invalid version specifier '$INPUT_VERSION'." >&2
+            exit 2
+          fi
           runner=(uvx "ai-sec-gate==${INPUT_VERSION}")
         else
           runner=(uvx ai-sec-gate)
@@ -110,7 +118,7 @@ runs:
           cleanup_report="$effective_report"
         fi
 
-        args=(check "$INPUT_PATH" --min-level "$INPUT_MIN_LEVEL")
+        args=(check --min-level "$INPUT_MIN_LEVEL")
         [ "$INPUT_PROVE" = "true" ] && args+=(--prove)
         [ "$INPUT_WITH_DEPS_AUDIT" = "true" ] && args+=(--with-deps-audit)
         [ "$INPUT_WITH_CLIPPY" = "true" ] && args+=(--with-clippy)
@@ -119,6 +127,7 @@ runs:
         [ -n "$INPUT_BADGE_FILE" ] && args+=(--badge "$INPUT_BADGE_FILE")
         [ -n "$INPUT_BASELINE" ] && args+=(--baseline "$INPUT_BASELINE")
         [ -n "$effective_report" ] && args+=(--report "$effective_report")
+        args+=(-- "$INPUT_PATH")
 
         set +e
         output="$("${runner[@]}" "${args[@]}" 2>&1)"
@@ -131,9 +140,16 @@ runs:
         fi
         [ -n "$cleanup_report" ] && rm -f "$cleanup_report"
 
-        level="$(printf '%s\n' "$output" | sed -n 's/^Maturity: Level \([1-4]\).*/\1/p' | head -n 1)"
-        echo "maturity_level=${level:-0}" >> "$GITHUB_OUTPUT"
-        echo "sarif_file=${INPUT_SARIF_FILE}" >> "$GITHUB_OUTPUT"
-        echo "badge_file=${INPUT_BADGE_FILE}" >> "$GITHUB_OUTPUT"
-        echo "report_file=${INPUT_REPORT_FILE}" >> "$GITHUB_OUTPUT"
+        write_output() {
+          local key="$1"
+          local val="${2//$'\r'/}"
+          val="${val//$'\n'/}"
+          printf '%s=%s\n' "$key" "$val" >> "$GITHUB_OUTPUT"
+        }
+
+        level="$(printf '%s\n' "$output" | sed -n '2s/^Maturity: Level \([1-4]\).*/\1/p')"
+        write_output "maturity_level" "${level:-0}"
+        write_output "sarif_file" "$INPUT_SARIF_FILE"
+        write_output "badge_file" "$INPUT_BADGE_FILE"
+        write_output "report_file" "$INPUT_REPORT_FILE"
         exit "$status"

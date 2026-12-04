@@ -16,6 +16,7 @@ from ai_sec_gate.adapters.base import (
     strip_c_comments,
 )
 from ai_sec_gate.models import AdapterResult, Finding
+from ai_sec_gate.safety import MAX_SOURCE_FILE_BYTES, is_confined_regular_file, safe_read_text
 
 GO_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 GO_FN_RE = re.compile(r"\bfunc\s++(?:\([^()]{0,120}+\)\s*+)?([A-Za-z_][A-Za-z0-9_]*+)\s*+\(([^()]{0,300}+)\)")
@@ -102,13 +103,13 @@ def _compute_go_fn_scopes(st_lines: list[str]) -> tuple[list[set[str]], list[boo
 
 
 def _scan_go_file(
+    root: pathlib.Path,
     file_path: pathlib.Path,
     rel_path: str,
     cfg: dict[str, Any],
 ) -> list[Finding]:
-    try:
-        raw_text = file_path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
+    raw_text = safe_read_text(file_path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+    if raw_text is None:
         return []
 
     raw_lines = raw_text.splitlines()
@@ -287,7 +288,7 @@ def _scan_go_file(
 
 
 def _run_govulncheck(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
-    if not (root / "go.mod").is_file():
+    if not is_confined_regular_file(root, root / "go.mod"):
         return [], []
     if shutil.which("govulncheck") is None:
         return [], ["govulncheck not installed on PATH; skipping Go dependency audit."]
@@ -352,7 +353,7 @@ class GoAdapter(LanguageAdapter):
         notes: list[str] = []
         for gf in prod_files:
             rel = gf.relative_to(root).as_posix()
-            findings.extend(_scan_go_file(gf, rel, cfg))
+            findings.extend(_scan_go_file(root, gf, rel, cfg))
 
         if with_deps_audit:
             dep_findings, dep_notes = _run_govulncheck(root)
@@ -380,5 +381,5 @@ class GoAdapter(LanguageAdapter):
         rel = file_path.relative_to(root).as_posix()
         result = AdapterResult(language=self.language, detected=True, files_scanned=1)
         if not _is_go_non_prod_path(rel):
-            result.findings.extend(_scan_go_file(file_path, rel, cfg))
+            result.findings.extend(_scan_go_file(root, file_path, rel, cfg))
         return result

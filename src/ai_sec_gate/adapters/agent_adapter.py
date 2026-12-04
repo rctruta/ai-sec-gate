@@ -10,6 +10,7 @@ import urllib.parse
 
 from ai_sec_gate.adapters.base import LanguageAdapter, is_placeholder_secret, iter_repo_files
 from ai_sec_gate.models import AdapterResult, Finding
+from ai_sec_gate.safety import MAX_CONFIG_FILE_BYTES, safe_read_text
 
 # Bidirectional control codepoints (Trojan Source CVE-2021-42574).
 BIDI_CODEPOINTS: frozenset[int] = frozenset(
@@ -241,11 +242,8 @@ class AgentSurfaceAdapter(LanguageAdapter):
         *,
         is_instruction_file: bool,
     ) -> list[Finding]:
-        try:
-            if path.stat().st_size > 2_097_152:
-                return []
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        text = safe_read_text(path, root=root, max_bytes=2_097_152)
+        if text is None:
             return []
 
         if not text or ord(max(text)) < 0x061C:
@@ -289,9 +287,12 @@ class AgentSurfaceAdapter(LanguageAdapter):
     ) -> list[Finding]:
         rel = mcp_path.relative_to(root).as_posix()
         findings: list[Finding] = []
+        raw_mcp = safe_read_text(mcp_path, root=root, max_bytes=MAX_CONFIG_FILE_BYTES, errors="strict")
+        if raw_mcp is None:
+            return findings
         try:
-            data = json.loads(mcp_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = json.loads(raw_mcp)
+        except json.JSONDecodeError:
             return findings
         if not isinstance(data, dict):
             return findings

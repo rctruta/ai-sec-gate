@@ -201,10 +201,10 @@ def _parse_quantifier(pattern: str, idx: int) -> tuple[_Quant | None, int]:
             body = pattern[idx + 1 : j].replace(" ", "")
             if "," in body:
                 lo_s, hi_s = body.split(",", 1)
-                if not lo_s.isdigit() or (hi_s and not hi_s.isdigit()):
+                if not lo_s.isdigit() or len(lo_s) > 6 or (hi_s and (not hi_s.isdigit() or len(hi_s) > 6)):
                     return None, idx
                 q = _Quant(int(lo_s), int(hi_s) if hi_s else None)
-            elif body.isdigit():
+            elif body.isdigit() and len(body) <= 6:
                 val = int(body)
                 q = _Quant(val, val)
             else:

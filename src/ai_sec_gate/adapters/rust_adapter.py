@@ -19,6 +19,12 @@ from ai_sec_gate.adapters.base import (
 )
 from ai_sec_gate.models import AdapterResult, Finding
 from ai_sec_gate.redos import analyze_regex_redos
+from ai_sec_gate.safety import (
+    MAX_CONFIG_FILE_BYTES,
+    MAX_SOURCE_FILE_BYTES,
+    is_confined_regular_file,
+    safe_read_text,
+)
 
 UNSAFE_ITEM_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b)")
 UNSAFE_BLOCK_OR_IMPL_RE = re.compile(r"\bunsafe\s*(?:\{|impl\b)")
@@ -49,20 +55,28 @@ CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
 def _blank_cfg_test_modules(source: str) -> str:
-    """Replace `#[cfg(test)] mod ... { ... }` bodies with spaces, preserving newlines."""
+    """Replace `#[cfg(test)] mod ... { ... }` bodies with spaces in strictly O(N) time, preserving newlines."""
     chars = list(source)
     n = len(source)
+    high_water = 0
     for match in CFG_TEST_RE.finditer(source):
+        if match.start() < high_water:
+            continue
         i = match.end()
         # Advance to opening `{` of the annotated module/fn, skipping attributes/whitespace/keywords.
         while i < n and source[i] != "{":
             if source[i] == ";":
                 break
             i += 1
-        if i >= n or source[i] != "{":
+        if i >= n:
+            high_water = n
+            break
+        if source[i] != "{":
+            high_water = i + 1
             continue
         depth = 0
         start = match.start()
+        closed = False
         while i < n:
             if source[i] == "{":
                 depth += 1
@@ -72,19 +86,25 @@ def _blank_cfg_test_modules(source: str) -> str:
                     for k in range(start, i + 1):
                         if chars[k] != "\n":
                             chars[k] = " "
+                    high_water = i + 1
+                    closed = True
                     break
             i += 1
+        if not closed:
+            high_water = n
+            break
     return "".join(chars)
 
 
 def _discover_cargo_manifests(root: pathlib.Path, ignore_dirs: set[str] | None = None) -> list[pathlib.Path]:
     manifests: list[pathlib.Path] = []
     root_manifest = root / "Cargo.toml"
-    if root_manifest.is_file():
+    raw_root = safe_read_text(root_manifest, root=root, max_bytes=MAX_CONFIG_FILE_BYTES, errors="strict")
+    if raw_root is not None:
         manifests.append(root_manifest)
         try:
-            data = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
+            data = tomllib.loads(raw_root)
+        except tomllib.TOMLDecodeError:
             data = {}
 
         members = data.get("workspace", {}).get("members", [])
@@ -92,9 +112,18 @@ def _discover_cargo_manifests(root: pathlib.Path, ignore_dirs: set[str] | None =
             for pattern in members:
                 if not isinstance(pattern, str):
                     continue
-                for match in sorted(root.glob(pattern)):
+                norm_pat = pattern.strip().replace("\\", "/")
+                if not norm_pat or norm_pat.startswith("/") or ".." in norm_pat.split("/") or "\x00" in norm_pat:
+                    continue
+                try:
+                    matches = sorted(root.glob(norm_pat))
+                except (OSError, ValueError, NotImplementedError):
+                    continue
+                for match in matches:
+                    if match.is_symlink():
+                        continue
                     candidate = match / "Cargo.toml" if match.is_dir() else match
-                    if candidate.is_file() and candidate not in manifests:
+                    if is_confined_regular_file(root, candidate) and candidate not in manifests:
                         manifests.append(candidate)
 
     for entry in iter_repo_files(root, ignore_dirs if ignore_dirs is not None else set()):
@@ -219,9 +248,8 @@ class RustAdapter(LanguageAdapter):
         for path in rs_files:
             rel = path.relative_to(root).as_posix()
             is_test = _is_rust_non_prod_path(rel)
-            try:
-                raw = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            raw = safe_read_text(path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+            if raw is None:
                 continue
 
             prod_raw = raw if is_test else _blank_cfg_test_modules(raw)
@@ -258,9 +286,8 @@ class RustAdapter(LanguageAdapter):
         rel = file_path.relative_to(root).as_posix()
         result = AdapterResult(language=self.language, detected=True, files_scanned=1)
         is_test = _is_rust_non_prod_path(rel)
-        try:
-            raw = file_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        raw = safe_read_text(file_path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+        if raw is None:
             return result
         prod_raw = raw if is_test else _blank_cfg_test_modules(raw)
         structural = strip_c_comments(prod_raw, blank_strings=True, single_quote_strings=False)
@@ -271,9 +298,12 @@ class RustAdapter(LanguageAdapter):
     def _check_cargo_manifest(self, root: pathlib.Path, manifest: pathlib.Path) -> list[Finding]:
         findings: list[Finding] = []
         rel = manifest.relative_to(root).as_posix()
+        raw = safe_read_text(manifest, root=root, max_bytes=MAX_CONFIG_FILE_BYTES, errors="strict")
+        if raw is None:
+            return findings
         try:
-            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
+            data = tomllib.loads(raw)
+        except tomllib.TOMLDecodeError:
             return findings
 
         dep_tables = [
@@ -543,7 +573,7 @@ class RustAdapter(LanguageAdapter):
 
     def _run_cargo_audit(self, root: pathlib.Path, result: AdapterResult) -> None:
         cargo_bin = shutil.which("cargo")
-        if not cargo_bin or not (root / "Cargo.lock").is_file():
+        if not cargo_bin or not is_confined_regular_file(root, root / "Cargo.lock"):
             result.notes.append("cargo audit skipped (requires cargo and Cargo.lock).")
             return
         try:
