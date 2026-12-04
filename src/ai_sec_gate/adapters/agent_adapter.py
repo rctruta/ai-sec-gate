@@ -74,6 +74,36 @@ MCP_CONFIG_REL_PATHS = frozenset(
         "claude_desktop_config.json",
     }
 )
+GHA_RUN_KEY_RE = re.compile(r"^([ \t]*+)(?:-[ \t]++)?run:[ \t]*+(.*)$")
+UNTRUSTED_GHA_EXPR_RE = re.compile(
+    r"\$\{\{[ \t]*+"
+    r"("
+    r"github\.head_ref"
+    r"|github\.event\.(?:"
+    r"issue\.(?:title|body)"
+    r"|pull_request\.(?:title|body|head\.(?:ref|label|repo\.default_branch))"
+    r"|comment\.body"
+    r"|review(?:_comment)?\.body"
+    r"|discussion\.(?:title|body)"
+    r"|head_commit\.(?:message|author\.(?:name|email))"
+    r"|commits\[[^\]]{1,20}+\]\.(?:message|author\.(?:name|email))"
+    r"|workflow_run\.(?:head_branch|head_commit\.message)"
+    r"|pages\[[^\]]{1,20}+\]\.page_name"
+    r")"
+    r"|inputs\.[A-Za-z0-9_-]{1,80}+"
+    r")"
+    r"[ \t]*+\}\}"
+)
+
+
+def _is_gha_workflow_or_action(rel_lower: str) -> bool:
+    if rel_lower in ("action.yml", "action.yaml"):
+        return True
+    if rel_lower.startswith(".github/workflows/") and rel_lower.endswith((".yml", ".yaml")):
+        return True
+    if rel_lower.startswith(".github/actions/") and rel_lower.endswith(("/action.yml", "/action.yaml")):
+        return True
+    return False
 
 
 def _classify_dangerous_codepoint(cp: int, *, char_index: int, is_instruction_file: bool) -> str | None:
@@ -173,6 +203,7 @@ class AgentSurfaceAdapter(LanguageAdapter):
 
         unicode_candidates: list[tuple[pathlib.Path, bool]] = []
         mcp_files: list[pathlib.Path] = []
+        gha_files: list[pathlib.Path] = []
 
         for entry in iter_repo_files(root, ignore_dirs):
             fname = entry.name
@@ -190,6 +221,9 @@ class AgentSurfaceAdapter(LanguageAdapter):
             if fname in mcp_names or rel in MCP_CONFIG_REL_PATHS:
                 mcp_files.append(entry)
 
+            if _is_gha_workflow_or_action(rel_lower):
+                gha_files.append(entry)
+
         result = AdapterResult(
             language=self.language,
             detected=True,
@@ -201,6 +235,9 @@ class AgentSurfaceAdapter(LanguageAdapter):
 
         for mcp_path in mcp_files:
             result.findings.extend(self._scan_mcp_config(root, mcp_path, agent_cfg))
+
+        for gha_path in gha_files:
+            result.findings.extend(self._scan_gha_script_injection(root, gha_path))
 
         return result
 
@@ -226,14 +263,85 @@ class AgentSurfaceAdapter(LanguageAdapter):
         )
         is_unicode = is_instr or fname.endswith(UNICODE_SCAN_SUFFIXES)
         is_mcp = fname in mcp_names or rel in MCP_CONFIG_REL_PATHS
-        if not (is_unicode or is_mcp):
+        is_gha = _is_gha_workflow_or_action(rel_lower)
+        if not (is_unicode or is_mcp or is_gha):
             return None
         result = AdapterResult(language=self.language, detected=True, files_scanned=1)
         if is_unicode:
             result.findings.extend(self._scan_unicode_file(root, file_path, is_instruction_file=is_instr))
         if is_mcp:
             result.findings.extend(self._scan_mcp_config(root, file_path, agent_cfg))
+        if is_gha:
+            result.findings.extend(self._scan_gha_script_injection(root, file_path))
         return result
+
+    def _scan_gha_script_injection(
+        self,
+        root: pathlib.Path,
+        wf_path: pathlib.Path,
+    ) -> list[Finding]:
+        """Detect untrusted `${{ github.event.* / inputs.* }}` directly interpolated inside `run:` shell commands."""
+        text = safe_read_text(wf_path, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+        if text is None or "${{" not in text:
+            return []
+
+        rel = wf_path.relative_to(root).as_posix()
+        findings: list[Finding] = []
+        in_run_block = False
+        block_base_indent = 0
+
+        for idx, raw_line in enumerate(text.splitlines()):
+            lineno = idx + 1
+            stripped = raw_line.strip()
+            line_indent = len(raw_line) - len(raw_line.lstrip(" \t"))
+
+            if in_run_block:
+                if stripped and line_indent <= block_base_indent:
+                    in_run_block = False
+                else:
+                    m_expr = UNTRUSTED_GHA_EXPR_RE.search(raw_line)
+                    if m_expr:
+                        findings.append(
+                            Finding(
+                                rule_id="CI-INJECT-001",
+                                severity="CRITICAL",
+                                language=self.language,
+                                path=rel,
+                                line=lineno,
+                                message=f"Untrusted GitHub Actions expression `${{{{ {m_expr.group(1)} }}}}` interpolated directly inside `run:` shell block (CWE-78).",
+                                remediation="Bind the expression to an intermediate `env:` variable and reference it as a double-quoted shell variable (`\"$VAR\"`) in `run:`.",
+                            )
+                        )
+                    continue
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            m_run = GHA_RUN_KEY_RE.match(raw_line)
+            if not m_run:
+                continue
+
+            rest = m_run.group(2).strip()
+            if rest.startswith(("|", ">")):
+                in_run_block = True
+                block_base_indent = len(m_run.group(1))
+                continue
+
+            m_expr = UNTRUSTED_GHA_EXPR_RE.search(rest)
+            if m_expr:
+                findings.append(
+                    Finding(
+                        rule_id="CI-INJECT-001",
+                        severity="CRITICAL",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message=f"Untrusted GitHub Actions expression `${{{{ {m_expr.group(1)} }}}}` interpolated directly inside `run:` command (CWE-78).",
+                        remediation="Bind the expression to an intermediate `env:` variable and reference it as a double-quoted shell variable (`\"$VAR\"`) in `run:`.",
+                    )
+                )
+
+        return findings
 
     def _scan_unicode_file(
         self,

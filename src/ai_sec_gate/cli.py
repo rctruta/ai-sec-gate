@@ -16,6 +16,11 @@ from ai_sec_gate.runner import evaluate_repository, normalize_rule_filters
 from ai_sec_gate.safety import sanitize_terminal
 
 
+_BROAD_HOME_SUBDIRS = frozenset(
+    {"Library", "AppData", "Applications", "Desktop", "Downloads", "Documents"}
+)
+
+
 def _find_ancestor_git_root(target: pathlib.Path) -> pathlib.Path | None:
     resolved = target.resolve()
     if (resolved / ".git").exists():
@@ -23,6 +28,27 @@ def _find_ancestor_git_root(target: pathlib.Path) -> pathlib.Path | None:
     for parent in resolved.parents:
         if (parent / ".git").exists():
             return parent
+    return None
+
+
+def _broad_non_git_target_reason(target: pathlib.Path) -> str | None:
+    """Return a human-readable reason if `target` is a broad non-git OS/home directory, else None."""
+    try:
+        resolved = target.resolve()
+    except OSError:
+        return None
+    if not resolved.is_dir() or (resolved / ".git").exists():
+        return None
+    if resolved == resolved.parent:
+        return "filesystem root directory"
+    try:
+        home = pathlib.Path.home().resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == home:
+        return "home directory"
+    if resolved.parent == home and resolved.name in _BROAD_HOME_SUBDIRS:
+        return f"broad user directory '{resolved.name}'"
     return None
 
 
@@ -60,6 +86,16 @@ def _format_text(
             elif not report.findings and l3_failing:
                 ids = ", ".join(l3_failing)
                 lines.append(f"  tip: resolve failing posture check(s) ({ids}) to reach Level 3 (LEVEL_3_HARDENED).")
+        if (
+            ancestor_git is None
+            and not is_remote_target(report.target)
+            and pathlib.Path(report.target).is_dir()
+            and not (pathlib.Path(report.target) / ".git").exists()
+        ):
+            lines.append(
+                "  note: target is not a git repository (browser/IDE cache dirs auto-skipped); "
+                "git-backed posture checks may not apply."
+            )
 
     if report.posture:
         lines.append("")
@@ -327,7 +363,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         target = pathlib.Path(raw_target)
         if not target.exists():
-            print(f"Error: target path '{raw_target}' does not exist.", file=sys.stderr)
+            print(f"Error: target path '{sanitize_terminal(raw_target)}' does not exist.", file=sys.stderr)
+            return 2
+
+        broad_reason = _broad_non_git_target_reason(target)
+        if broad_reason is not None:
+            print(
+                f"Error: refusing to scan {broad_reason} ('{sanitize_terminal(raw_target)}') directly; "
+                "pass a specific project repository or source file.",
+                file=sys.stderr,
+            )
             return 2
 
         if args.command == "prove":

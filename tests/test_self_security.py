@@ -524,3 +524,176 @@ def test_symlink_escape_cargo_traversal_and_parser_dos_resilience(
     assert ruff_cmds, "Expected ruff to be invoked"
     assert "--isolated" in ruff_cmds[0]
     assert "--no-cache" in ruff_cmds[0]
+
+
+def test_non_git_app_cache_guard_and_broad_directory_refusal(tmp_path: pathlib.Path, capsys) -> None:
+    """Non-git scan guard skips browser/IDE caches, caps walk size, and refuses scanning ~ or / directly."""
+    from ai_sec_gate.adapters.base import iter_repo_files
+    from ai_sec_gate.cli import _broad_non_git_target_reason
+
+    # 1. App-data directory (like ~/.gemini) containing browser profile + cache JS with ReDoS MUST skip caches cleanly
+    app_dir = tmp_path / "app_data"
+    (app_dir / "browser_root" / "Default" / "Code Cache").mkdir(parents=True)
+    (app_dir / "browser_root" / "Local State").write_text("{}", encoding="utf-8")
+    (app_dir / "browser_root" / "Default" / "Code Cache" / "cached.js").write_text(
+        "const r = /(a+)+$/;\n",
+        encoding="utf-8",
+    )
+    (app_dir / "custom_prof" / "IndexedDB").mkdir(parents=True)
+    (app_dir / "custom_prof" / "Preferences").write_text("{}", encoding="utf-8")
+    (app_dir / "custom_prof" / "cached_ext.js").write_text("const r = /(b+)+$/;\n", encoding="utf-8")
+    # Legitimate non-browser `Default/` source directory MUST still be scanned!
+    (app_dir / "Default").mkdir(parents=True)
+    (app_dir / "Default" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    rep = evaluate_repository(app_dir, no_external_sast=True)
+    assert rep.findings == []
+    py_adapter = next(a for a in rep.adapters if a.language == "python")
+    assert py_adapter.files_scanned == 1
+
+    capsys.readouterr()
+    main(["check", str(app_dir), "--no-external-sast"])
+    out = capsys.readouterr().out
+    assert "target is not a git repository" in out
+
+    # 2. Non-git file walk enforces max_non_git_files cap
+    many_dir = tmp_path / "many"
+    many_dir.mkdir()
+    for i in range(12):
+        (many_dir / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+    capped = iter_repo_files(many_dir, set(), max_non_git_files=5)
+    assert len(capped) == 5
+
+    # 3. Root / and home directory ~ MUST be refused cleanly (exit 2)
+    assert _broad_non_git_target_reason(pathlib.Path("/")) == "filesystem root directory"
+    assert _broad_non_git_target_reason(pathlib.Path.home()) == "home directory"
+    capsys.readouterr()
+    assert main(["check", str(pathlib.Path.home())]) == 2
+    assert "refusing to scan home directory" in capsys.readouterr().err.lower()
+
+
+def test_py_archive_001_zip_tar_slip_vulnerable_vs_remediated(tmp_path: pathlib.Path, capsys) -> None:
+    """PY-ARCHIVE-001 flags unguarded tarfile/zipfile extractall/extract and stays quiet on filter='data' or confined extraction."""
+    vuln = tmp_path / "archive_vuln"
+    vuln.mkdir()
+    (vuln / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (vuln / "unpack.py").write_text(
+        "import tarfile\n"
+        "import zipfile\n\n"
+        "def bad_tar(path: str, dest: str) -> None:\n"
+        "    with tarfile.open(path) as tf:\n"
+        "        tf.extractall(dest)\n\n"
+        "def bad_zip(path: str, dest: str) -> None:\n"
+        "    with zipfile.ZipFile(path) as zf:\n"
+        "        zf.extractall(dest)\n\n"
+        "def bad_tar_single(path: str, member, dest: str) -> None:\n"
+        "    with tarfile.open(path) as tf:\n"
+        "        tf.extract(member, dest)\n",
+        encoding="utf-8",
+    )
+    rep_vuln = evaluate_repository(vuln, no_external_sast=True)
+    archive_hits = [f for f in rep_vuln.findings if f.rule_id == "PY-ARCHIVE-001"]
+    assert len(archive_hits) == 3
+
+    safe = tmp_path / "archive_safe"
+    safe.mkdir()
+    (safe / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (safe / "unpack_safe.py").write_text(
+        "from pathlib import Path\n"
+        "import tarfile\n"
+        "import zipfile\n\n"
+        "def safe_tar_str(path: str, dest: str) -> None:\n"
+        "    with tarfile.open(path) as tf:\n"
+        '        tf.extractall(dest, filter="data")\n\n'
+        "def safe_tar_fn(path: str, dest: str) -> None:\n"
+        "    with tarfile.open(path) as tf:\n"
+        "        tf.extractall(dest, filter=tarfile.data_filter)\n\n"
+        "def safe_zip(path: str, dest: Path) -> None:\n"
+        "    root = dest.resolve()\n"
+        "    with zipfile.ZipFile(path) as zf:\n"
+        "        for m in zf.infolist():\n"
+        "            cand = (root / m.filename).resolve()\n"
+        "            if not cand.is_relative_to(root):\n"
+        '                raise ValueError("escape")\n'
+        "            zf.extract(m, root)\n\n"
+        "def unrelated_df_extract(df):\n"
+        '    return df.str.extract(r"([a-z]+)")\n',
+        encoding="utf-8",
+    )
+    rep_safe = evaluate_repository(safe, no_external_sast=True)
+    assert [f for f in rep_safe.findings if f.rule_id == "PY-ARCHIVE-001"] == []
+
+    capsys.readouterr()
+    assert main(["explain", "PY-ARCHIVE-001"]) == 0
+    exp = capsys.readouterr().out
+    assert "CWE-22" in exp
+    assert "filter='data'" in exp
+
+
+def test_ci_inject_001_github_actions_script_injection_and_security_md(tmp_path: pathlib.Path, capsys) -> None:
+    """CI-INJECT-001 catches untrusted ${{ github.event.* / inputs.* }} in run: blocks and stays quiet on env: bindings."""
+    vuln = tmp_path / "gha_vuln"
+    (vuln / ".github" / "workflows").mkdir(parents=True)
+    (vuln / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (vuln / ".github" / "workflows" / "triage.yml").write_text(
+        "name: triage\n"
+        "on: [issues, pull_request]\n"
+        "jobs:\n"
+        "  greet:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo '${{ github.event.pull_request.head.ref }}'\n"
+        "      - name: Block run\n"
+        "        run: |\n"
+        "          TITLE=\"${{ github.event.issue.title }}\"\n"
+        "          echo \"$TITLE\"\n",
+        encoding="utf-8",
+    )
+    (vuln / "action.yml").write_text(
+        "name: demo\n"
+        "runs:\n"
+        "  using: composite\n"
+        "  steps:\n"
+        "    - shell: bash\n"
+        "      run: |\n"
+        "        echo ${{ inputs.target_path }}\n",
+        encoding="utf-8",
+    )
+
+    rep_vuln = evaluate_repository(vuln, no_external_sast=True)
+    ci_hits = [f for f in rep_vuln.findings if f.rule_id == "CI-INJECT-001"]
+    assert len(ci_hits) == 3
+    assert rep_vuln.level == MaturityLevel.LEVEL_1_BROKEN
+
+    # Targeted --rule CI-INJECT-001 works on single workflow file
+    assert main(["check", str(vuln / "action.yml"), "--rule", "CI-INJECT-001"]) == 1
+
+    # Safe workflow binding untrusted inputs through env: MUST produce 0 CI-INJECT-001 findings
+    safe = tmp_path / "gha_safe"
+    (safe / ".github" / "workflows").mkdir(parents=True)
+    (safe / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (safe / ".github" / "workflows" / "safe.yml").write_text(
+        "name: safe\n"
+        "on: [issues]\n"
+        "jobs:\n"
+        "  greet:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - name: Safe env binding\n"
+        "        env:\n"
+        "          ISSUE_TITLE: ${{ github.event.issue.title }}\n"
+        "        run: |\n"
+        "          printf '%s\\n' \"$ISSUE_TITLE\"\n",
+        encoding="utf-8",
+    )
+    rep_safe = evaluate_repository(safe, no_external_sast=True)
+    assert [f for f in rep_safe.findings if f.rule_id == "CI-INJECT-001"] == []
+
+    # explain CLI documents CI-INJECT-001 and public SECURITY.md exists with threat model
+    capsys.readouterr()
+    assert main(["explain", "CI-INJECT-001"]) == 0
+    assert "CWE-78" in capsys.readouterr().out
+
+    sec_md = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert "Threat Model" in sec_md
+    assert "Private Vulnerability Reporting" in sec_md

@@ -58,6 +58,8 @@ SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "call", "check_call", "check_
 HTTP_CLIENT_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options", "request"})
 HTTP_TLS_METHODS = HTTP_CLIENT_METHODS | frozenset({"Client", "AsyncClient"})
 SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
+ARCHIVE_RECEIVER_HINTS = ("tar", "tf", "zip", "zf", "archive", "arch", "pkg", "wheel", "whl", "bundle")
+SAFE_TAR_FILTERS = frozenset({"data", "tar", "data_filter", "tar_filter"})
 PY_SQL_VERB_RE = re.compile(
     r"\b(?:SELECT\s++.{1,120}?\bFROM\b|INSERT\s++INTO\b|UPDATE\s++[A-Za-z0-9_.\"`]+\s++SET\b|DELETE\s++FROM\b|DROP\s++TABLE\b|ALTER\s++TABLE\b)",
     re.IGNORECASE | re.DOTALL,
@@ -145,6 +147,8 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.imported_hash_funcs: set[str] = set()
         self.compiled_re_methods: dict[str, set[str]] = {}
         self.current_assign_var: list[str | None] = []
+        self.uses_tarfile: bool = False
+        self.uses_zipfile: bool = False
         self.findings: list[Finding] = []
 
     def visit_Module(self, node: ast.Module) -> None:
@@ -179,6 +183,10 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 self.subprocess_aliases.add(bound)
             elif alias.name == "yaml":
                 self.yaml_aliases.add(bound)
+            elif alias.name == "tarfile":
+                self.uses_tarfile = True
+            elif alias.name == "zipfile":
+                self.uses_zipfile = True
             elif alias.name in ("requests", "httpx"):
                 self.http_client_aliases.add(bound)
             elif (
@@ -222,6 +230,10 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             for alias in node.names:
                 if alias.name in ("Path", "PurePath", "PosixPath", "WindowsPath"):
                     self.pathlib_classes.add(alias.asname or alias.name)
+        elif mod == "tarfile":
+            self.uses_tarfile = True
+        elif mod == "zipfile":
+            self.uses_zipfile = True
         elif (
             mod in ("hashlib", "Crypto.Hash", "Cryptodome.Hash", "cryptography.hazmat.primitives.hashes")
             or mod.endswith((".hashes", ".Hash"))
@@ -467,6 +479,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             self._check_jwt_and_cors(node)
             self._check_ai_model_loading(node)
             self._check_os_path_join(node)
+            self._check_archive_extraction(node)
             self._check_credential_fallbacks(node)
             self._check_weak_kdf_iterations(node)
             self._check_owasp_injection_tls_deser_ssrf(node)
@@ -972,6 +985,42 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     remediation="Resolve with `pathlib.Path(base, user_path).resolve()` and verify `.is_relative_to(base.resolve())`.",
                 )
             )
+
+    def _check_archive_extraction(self, node: ast.Call) -> None:
+        """Detect unsafe tarfile/zipfile extractall()/extract() without filter='data' or path confinement (PY-ARCHIVE-001)."""
+        if not (self.uses_tarfile or self.uses_zipfile):
+            return
+        if not (isinstance(node.func, ast.Attribute) and node.func.attr in ("extractall", "extract")):
+            return
+        if self.fn_has_path_guard and self.fn_has_path_guard[-1]:
+            return
+
+        # For `.extract(...)` (more generic name than `.extractall`), require an archive-like receiver name.
+        if node.func.attr == "extract":
+            recv_names = _names_in_node(node.func.value)
+            if not any(any(h in nm for h in ARCHIVE_RECEIVER_HINTS) for nm in recv_names):
+                return
+
+        # Check for Python 3.12+ safe `filter="data"` / `filter="tar"` / `tarfile.data_filter`
+        filter_expr = next((kw.value for kw in node.keywords if kw.arg == "filter"), None)
+        if filter_expr is not None:
+            if isinstance(filter_expr, ast.Constant) and isinstance(filter_expr.value, str):
+                if filter_expr.value.lower() in SAFE_TAR_FILTERS:
+                    return
+            elif _base_class_name(filter_expr) in SAFE_TAR_FILTERS:
+                return
+
+        self.findings.append(
+            Finding(
+                rule_id="PY-ARCHIVE-001",
+                severity="HIGH",
+                language="python",
+                path=self.rel_path,
+                line=node.lineno,
+                message=f"Unsafe archive `.{node.func.attr}()` without `filter='data'` or path confinement enables Zip/Tar Slip (CWE-22).",
+                remediation="Pass `filter='data'` to `tarfile.extractall()` or validate every member's `.resolve().is_relative_to(dest.resolve())` and reject symlinks before writing.",
+            )
+        )
 
     def _is_compiled_re_anchored_only(self) -> bool:
         if not self.current_assign_var:

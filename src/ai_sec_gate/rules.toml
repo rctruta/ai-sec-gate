@@ -169,6 +169,7 @@ level_1_rules = [
     "GO-SQL-001",
     "SEC-UNICODE-001",
     "MCP-SECRET-001",
+    "CI-INJECT-001",
 ]
 ignore_dirs = [
     ".git",
@@ -197,6 +198,34 @@ ignore_dirs = [
     ".pytest_cache",
     ".ruff_cache",
     ".gates",
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "DawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "IndexedDB",
+    "Local Storage",
+    "Session Storage",
+    "Service Worker",
+    "blob_storage",
+    "WebStorage",
+    "Crashpad",
+    "CachedData",
+    "CachedExtensions",
+    "CachedExtensionVSIXs",
+    "browser_profile",
+    "User Data",
+    "user-data",
+    ".npm",
+    ".pnpm-store",
+    ".yarn",
+    ".cargo",
+    ".rustup",
+    ".gradle",
+    ".m2",
 ]
 
 [[probes]]
@@ -251,6 +280,13 @@ cwe = "CWE-798"
 owasp = "OWASP A07:2021 Identification & Authentication Failures"
 why = "Literal API tokens stored in `.mcp.json` or editor MCP configs leak into git history and are readable by any local tool or agent."
 action = "Replace hardcoded tokens with environment variable references (`${API_KEY}`), keep `.env` gitignored, and rotate any exposed credential."
+
+[rule_docs.CI-INJECT-001]
+title = "GitHub Actions Workflow Script Injection (`${{ ... }}` in `run:`)"
+cwe = "CWE-78"
+owasp = "OWASP A03:2021 Injection"
+why = "Interpolating untrusted GitHub Actions contexts (`github.event.issue.title`, `pull_request.head.ref`, `inputs.*`) directly inside `run:` shell blocks lets attackers break out of shell quoting and execute arbitrary commands on the CI runner."
+action = "Bind untrusted expressions to an intermediate `env:` variable (e.g. `INPUT_VAL: ${{ inputs.val }}`) and reference it safely as a quoted shell variable (`\"$INPUT_VAL\"`) inside `run:`."
 
 [rule_docs.PY-CRYPTO-001]
 title = "Broken Cryptographic Hash (MD4 / MD5 / SHA-1)"
@@ -307,6 +343,13 @@ cwe = "CWE-22"
 owasp = "OWASP A01:2021 Broken Access Control"
 why = "In Python, `os.path.join(base, '/etc/passwd')` and `Path(base) / '/etc/passwd'` completely discard `base` on absolute inputs or escape via `..` segments."
 action = "Resolve the joined path (`(Path(base) / user_input).resolve()`) and verify `resolved.is_relative_to(Path(base).resolve())` before accessing disk."
+
+[rule_docs.PY-ARCHIVE-001]
+title = "Unsafe Archive Extraction / Zip-Tar Slip (`extractall` / `extract`)"
+cwe = "CWE-22"
+owasp = "OWASP A01:2021 Broken Access Control"
+why = "Calling `tarfile.extractall()`/`extract()` without `filter='data'` or `zipfile.extractall()` without verifying member path confinement allows malicious archives containing `../` or symlinks to overwrite arbitrary files outside the target directory."
+action = "Pass `filter='data'` to `tarfile.extractall()` (Python 3.12+) or validate every member's resolved path with `.resolve().is_relative_to(dest.resolve())` and reject symlinks before extracting."
 
 [rule_docs.PY-AI-001]
 title = "Unpinned `trust_remote_code=True` Model Loading"
