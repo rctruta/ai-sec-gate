@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import pathlib
 import re
+from typing import Any
 
 from ai_sec_gate.adapters import get_adapters
 from ai_sec_gate.baseline import apply_filters_and_suppressions, write_baseline_file
@@ -61,6 +62,46 @@ def _build_snippet(
         marker = ">" if ln == finding.line else " "
         out.append(f"{marker} {ln:>{width}} | {text}")
     return "\n".join(out)
+
+
+def _is_tooling_path(root: pathlib.Path, rel_path: str, tooling_dirs: set[str]) -> bool:
+    if not tooling_dirs:
+        return False
+    parts = [seg.lower() for seg in rel_path.replace("\\", "/").lstrip("./").split("/") if seg]
+    if any(seg in tooling_dirs for seg in parts[:-1]):
+        return True
+    return root.name.lower() in tooling_dirs
+
+
+def _apply_path_context(
+    root: pathlib.Path,
+    adapter_results: list[AdapterResult],
+    cfg: dict[str, Any],
+) -> None:
+    """Tag findings with trust-boundary surface (`runtime` vs `docs/tooling`) and downgrade DoS/SSRF on non-runtime surfaces."""
+    ctx_cfg = cfg.get("context", {})
+    tooling_dirs = {str(d).strip().lower() for d in ctx_cfg.get("tooling_dirs", []) if str(d).strip()}
+    downgrade_rules = {str(r).strip().upper() for r in ctx_cfg.get("downgrade_rules", []) if str(r).strip()}
+    if not tooling_dirs:
+        return
+
+    for res in adapter_results:
+        if not res.findings:
+            continue
+        updated: list[Finding] = []
+        for f in res.findings:
+            if _is_tooling_path(root, f.path, tooling_dirs):
+                new_sev = f.severity
+                new_msg = f.message
+                if f.rule_id.upper() in downgrade_rules and str(f.severity).upper() in ("HIGH", "MEDIUM"):
+                    new_sev = "LOW"
+                    suffix = "[docs/tooling surface — low exploitability unless exposed to untrusted input]"
+                    if suffix not in new_msg:
+                        new_msg = f"{new_msg} {suffix}"
+                updated.append(replace(f, severity=new_sev, message=new_msg, context="docs/tooling"))
+            else:
+                updated.append(f)
+        res.findings = updated
 
 
 def _enrich_snippets(root: pathlib.Path, adapter_results: list[AdapterResult]) -> None:
@@ -134,6 +175,7 @@ def evaluate_repository(
                 )
             )
 
+    _apply_path_context(root, adapter_results, cfg)
     suppressed_count, pre_baseline_findings = apply_filters_and_suppressions(
         root,
         adapter_results,

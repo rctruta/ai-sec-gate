@@ -347,3 +347,46 @@ def test_inline_suppression_baseline_line_shift_and_toml_config(tmp_path: pathli
     payload = json.loads(capsys.readouterr().out)
     assert payload["summary"]["total_findings"] == 0
     assert payload["summary"]["suppressed_findings"] == 4
+
+
+def test_trust_boundary_path_context_severity_tiering(tmp_path: pathlib.Path) -> None:
+    """DoS/SSRF in docs/scripts/dev downgrade to LOW while runtime stays HIGH and RCE/secrets never downgrade."""
+    repo = tmp_path / "ctx_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "dev").mkdir(parents=True)
+    (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text('[project]\nname = "ctx"\nversion = "0.1.0"\n', encoding="utf-8")
+
+    redos_code = 'import re\nPAT = re.compile(r"```rust\\s*(.*?)```", re.DOTALL)\n'
+    (repo / "src" / "server.py").write_text(redos_code, encoding="utf-8")
+    (repo / "docs" / "rustdoc_trim.py").write_text(redos_code, encoding="utf-8")
+    (repo / "dev" / "release.py").write_text(
+        "import os\nimport subprocess\n"
+        'TOKEN = os.getenv("API_SECRET", "real-hardcoded-release-token-999")\n'
+        "def run_tag(tag: str) -> None:\n"
+        '    subprocess.check_output(f"git log {tag}", shell=True)\n',
+        encoding="utf-8",
+    )
+
+    rep = evaluate_repository(repo, no_external_sast=True)
+    by_key = {(f.path, f.rule_id): f for f in rep.findings}
+
+    # Runtime ReDoS stays HIGH; docs ReDoS downgrades to LOW with explicit surface note
+    f_rt = by_key[("src/server.py", "PY-DOS-001")]
+    assert f_rt.severity == "HIGH"
+    assert f_rt.context == "runtime"
+
+    f_docs = by_key[("docs/rustdoc_trim.py", "PY-DOS-001")]
+    assert f_docs.severity == "LOW"
+    assert f_docs.context == "docs/tooling"
+    assert "docs/tooling surface" in f_docs.message
+
+    # True RCE and hardcoded credentials in dev/ NEVER downgrade even though tagged docs/tooling
+    f_exec = by_key[("dev/release.py", "PY-EXEC-001")]
+    assert f_exec.severity == "CRITICAL"
+    assert f_exec.context == "docs/tooling"
+
+    f_cred = by_key[("dev/release.py", "PY-CRED-001")]
+    assert f_cred.severity == "HIGH"
+    assert f_cred.context == "docs/tooling"

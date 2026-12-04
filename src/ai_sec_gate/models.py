@@ -43,6 +43,7 @@ class Finding:
     message: str
     remediation: str
     snippet: str = ""
+    context: str = "runtime"
 
 
 @dataclass
