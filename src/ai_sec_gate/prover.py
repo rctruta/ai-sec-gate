@@ -8,6 +8,14 @@ import tempfile
 from typing import Any
 
 from ai_sec_gate.models import ProbeResult
+from ai_sec_gate.safety import (
+    MAX_CONFIG_FILE_BYTES,
+    is_confined_path,
+    safe_git_env,
+    safe_git_read_cmd,
+    safe_read_text,
+    sanitize_terminal,
+)
 
 
 def _probe_payload(kind: str) -> str:
@@ -35,14 +43,9 @@ FAST_PW_PROBE: dict[str, str] = {
 
 def _has_ai_sec_gate_hook(target_root: pathlib.Path) -> bool:
     for rel in (".pre-commit-config.yaml", ".githooks/pre-commit"):
-        p = target_root / rel
-        if p.is_file():
-            try:
-                text = p.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if "ai-sec-gate" in text or "ai_sec_gate" in text:
-                return True
+        text = safe_read_text(target_root / rel, root=target_root, max_bytes=MAX_CONFIG_FILE_BYTES)
+        if text is not None and ("ai-sec-gate" in text or "ai_sec_gate" in text):
+            return True
     return False
 
 
@@ -59,7 +62,7 @@ def _effective_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[di
 
 
 def _probe_git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = safe_git_env(dict(os.environ))
     env.pop("VIRTUAL_ENV", None)
     env["GIT_AUTHOR_NAME"] = "sec-probe"
     env["GIT_COMMITTER_NAME"] = "sec-probe"
@@ -79,7 +82,7 @@ def _is_precondition_unmet(returncode: int, combined_err: str) -> bool:
 
 
 def _first_diagnostic_line(text: str) -> str:
-    lines = [raw.strip() for raw in text.splitlines() if raw.strip()]
+    lines = [sanitize_terminal(raw).strip() for raw in text.splitlines() if raw.strip()]
     if not lines:
         return "non-zero hook exit"
     for line in lines:
@@ -92,13 +95,49 @@ def _first_diagnostic_line(text: str) -> str:
     return lines[-1][:160]
 
 
+def _safe_probe_target_file(clone_dir: pathlib.Path, rel_path: str) -> pathlib.Path | None:
+    """Resolve `rel_path` strictly inside `clone_dir`, rejecting absolute paths, traversal, `.git`, and symlinks."""
+    if not rel_path or "\x00" in rel_path:
+        return None
+    norm = rel_path.replace("\\", "/")
+    if norm.startswith("/") or norm.startswith("-"):
+        return None
+    parts = [seg for seg in norm.split("/") if seg and seg != "."]
+    if not parts or any(seg in ("..", ".git") for seg in parts):
+        return None
+
+    clone_resolved = clone_dir.resolve()
+    cur = clone_resolved
+    for seg in parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            return None
+    try:
+        resolved = cur.resolve()
+    except OSError:
+        return None
+    if resolved == clone_resolved or not resolved.is_relative_to(clone_resolved):
+        return None
+    return cur
+
+
 def _verify_clean_commit_control(
     clone_dir: pathlib.Path,
     probes_cfg: list[dict[str, Any]],
 ) -> list[ProbeResult] | None:
     """Verify hooks accept a benign commit so broken hooks cannot falsely pass probes."""
     rel_path = "probe_sec_clean_control.py"
-    target_file = clone_dir / rel_path
+    target_file = _safe_probe_target_file(clone_dir, rel_path)
+    if target_file is None:
+        return [
+            ProbeResult(
+                probe_id="clean-control",
+                description="Clean control commit must succeed before security probes can be trusted",
+                blocked=False,
+                detail="Refused unsafe or symlinked clean-control probe target path.",
+            )
+        ]
+
     target_file.write_text(
         '"""Benign control file for ai-sec-gate active hook prover."""\nPROBE_CONTROL = 1\n',
         encoding="utf-8",
@@ -107,14 +146,14 @@ def _verify_clean_commit_control(
     committed = False
     try:
         subprocess.run(
-            ["git", "-C", str(clone_dir), "add", "-f", rel_path],
+            safe_git_read_cmd("git", clone_dir, "add", "-f", "--", rel_path),
             check=True,
             capture_output=True,
             timeout=10,
             env=env,
         )
         commit_proc = subprocess.run(
-            ["git", "-C", str(clone_dir), "commit", "-m", "chore: clean control probe"],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(clone_dir), "commit", "-m", "chore: clean control probe"],
             capture_output=True,
             text=True,
             timeout=90,
@@ -151,17 +190,18 @@ def _verify_clean_commit_control(
                 probe_id="clean-control",
                 description="Clean control commit must succeed before security probes can be trusted",
                 blocked=False,
-                detail=f"Clean control probe error: {exc}",
+                detail=f"Clean control probe error: {sanitize_terminal(str(exc))}",
             )
         ]
     finally:
         reset_target = "HEAD~1" if committed else "HEAD"
         subprocess.run(
-            ["git", "-C", str(clone_dir), "reset", "--hard", reset_target],
+            safe_git_read_cmd("git", clone_dir, "reset", "--hard", reset_target),
             capture_output=True,
             timeout=10,
+            env=env,
         )
-        if target_file.exists():
+        if target_file.exists() and not target_file.is_symlink():
             target_file.unlink()
 
 
@@ -179,21 +219,42 @@ def run_active_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[Pr
         ]
 
     results: list[ProbeResult] = []
+    env = safe_git_env()
     with tempfile.TemporaryDirectory(prefix="ai-sec-gate-probe-") as tmp:
         clone_dir = pathlib.Path(tmp) / "repo"
         try:
             subprocess.run(
-                ["git", "clone", "-q", str(target_root), str(clone_dir)],
+                [
+                    "git",
+                    "clone",
+                    "-q",
+                    "--config",
+                    "core.symlinks=false",
+                    "--config",
+                    "core.fsmonitor=false",
+                    "--config",
+                    "core.hooksPath=/dev/null",
+                    "--config",
+                    "core.sshCommand=false",
+                    "--config",
+                    "submodule.recurse=false",
+                    "--",
+                    str(target_root),
+                    str(clone_dir),
+                ],
                 check=True,
                 capture_output=True,
                 timeout=30,
+                env=env,
             )
-            if (clone_dir / ".githooks").is_dir():
+            hooks_dir = clone_dir / ".githooks"
+            if hooks_dir.is_dir() and not hooks_dir.is_symlink() and is_confined_path(clone_dir, hooks_dir):
                 subprocess.run(
-                    ["git", "-C", str(clone_dir), "config", "core.hooksPath", ".githooks"],
+                    safe_git_read_cmd("git", clone_dir, "config", "core.hooksPath", ".githooks"),
                     check=True,
                     capture_output=True,
                     timeout=10,
+                    env=env,
                 )
         except (OSError, subprocess.SubprocessError) as exc:
             return [
@@ -201,7 +262,7 @@ def run_active_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[Pr
                     probe_id="clone-setup",
                     description="Clone target repository for isolated probing",
                     blocked=False,
-                    detail=f"Setup failed: {exc}",
+                    detail=f"Setup failed: {sanitize_terminal(str(exc))}",
                 )
             ]
 
@@ -226,20 +287,28 @@ def _execute_single_probe(
     rel_path: str,
     payload: str,
 ) -> ProbeResult:
-    target_file = clone_dir / rel_path
+    target_file = _safe_probe_target_file(clone_dir, rel_path)
+    if target_file is None:
+        return ProbeResult(
+            probe_id=probe_id,
+            description=description,
+            blocked=False,
+            detail="Refused unsafe or symlinked probe target path.",
+        )
+
     target_file.write_text(payload, encoding="utf-8")
     env = _probe_git_env()
 
     try:
         subprocess.run(
-            ["git", "-C", str(clone_dir), "add", "-f", rel_path],
+            safe_git_read_cmd("git", clone_dir, "add", "-f", "--", rel_path),
             check=True,
             capture_output=True,
             timeout=10,
             env=env,
         )
         commit_proc = subprocess.run(
-            ["git", "-C", str(clone_dir), "commit", "-m", f"test: probe {probe_id}"],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(clone_dir), "commit", "-m", f"test: probe {probe_id}"],
             capture_output=True,
             text=True,
             timeout=90,
@@ -257,14 +326,15 @@ def _execute_single_probe(
             detail = "git commit succeeded; pre-commit hook is missing or did not block the violation."
     except (OSError, subprocess.SubprocessError) as exc:
         blocked = False
-        detail = f"Probe error: {exc}"
+        detail = f"Probe error: {sanitize_terminal(str(exc))}"
     finally:
         subprocess.run(
-            ["git", "-C", str(clone_dir), "reset", "--hard", "HEAD"],
+            safe_git_read_cmd("git", clone_dir, "reset", "--hard", "HEAD"),
             capture_output=True,
             timeout=10,
+            env=env,
         )
-        if target_file.exists():
+        if target_file.exists() and not target_file.is_symlink():
             target_file.unlink()
 
     return ProbeResult(probe_id=probe_id, description=description, blocked=blocked, detail=detail)

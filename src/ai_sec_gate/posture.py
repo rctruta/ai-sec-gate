@@ -9,6 +9,14 @@ from typing import Any
 
 from ai_sec_gate.adapters.base import strip_yaml_comments
 from ai_sec_gate.models import PostureCheck
+from ai_sec_gate.safety import (
+    MAX_CONFIG_FILE_BYTES,
+    is_confined_path,
+    is_confined_regular_file,
+    safe_git_env,
+    safe_git_read_cmd,
+    safe_read_text,
+)
 
 USES_RE = re.compile(r"^[ \t]*+(?:-[ \t]*+)?uses:[ \t]*+([^\s#]+)", re.MULTILINE)
 
@@ -56,7 +64,8 @@ def evaluate_posture(
     *,
     only: set[str] | None = None,
 ) -> list[PostureCheck]:
-    sha_len = int(cfg["posture"]["sha_pin_length"])
+    raw_sha_len = int(cfg["posture"]["sha_pin_length"])
+    sha_len = max(1, min(128, raw_sha_len))
     checks = (
         ("POSTURE-ENV", lambda: _check_env_hygiene(root)),
         ("POSTURE-SECRETS", lambda: _check_secret_scanning(root)),
@@ -83,10 +92,11 @@ _COMPOSE_FILES: tuple[str, ...] = (
 )
 
 
-def _gitignore_ignores_env(gitignore: pathlib.Path) -> bool:
-    if not gitignore.is_file():
+def _gitignore_ignores_env(root: pathlib.Path) -> bool:
+    text = safe_read_text(root / ".gitignore", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if text is None:
         return False
-    for raw in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("!"):
             continue
@@ -103,20 +113,20 @@ def _detect_dotenv_usage(root: pathlib.Path) -> str | None:
         entries = []
 
     for entry in entries:
-        if entry.is_file() and (entry.name == ".env" or entry.name.startswith(".env.")):
+        if (entry.name == ".env" or entry.name.startswith(".env.")) and is_confined_regular_file(root, entry):
             return f"found `{entry.name}`"
 
     for compose_name in _COMPOSE_FILES:
-        cpath = root / compose_name
-        if cpath.is_file():
-            text = strip_yaml_comments(cpath.read_text(encoding="utf-8", errors="ignore"))
+        raw_compose = safe_read_text(root / compose_name, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+        if raw_compose is not None:
+            text = strip_yaml_comments(raw_compose)
             if "env_file:" in text:
                 return f"`env_file:` in `{compose_name}`"
 
     for manifest_name, tokens in _DOTENV_MANIFEST_TOKENS:
-        mpath = root / manifest_name
-        if mpath.is_file():
-            text = mpath.read_text(encoding="utf-8", errors="ignore").lower()
+        raw_manifest = safe_read_text(root / manifest_name, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+        if raw_manifest is not None:
+            text = raw_manifest.lower()
             for tok in tokens:
                 if tok in text:
                     clean_tok = tok.strip('"')
@@ -125,15 +135,16 @@ def _detect_dotenv_usage(root: pathlib.Path) -> str | None:
 
 
 def _check_env_hygiene(root: pathlib.Path) -> PostureCheck:
-    ignored = _gitignore_ignores_env(root / ".gitignore")
+    ignored = _gitignore_ignores_env(root)
 
     tracked = False
     if (root / ".git").exists():
         try:
             proc = subprocess.run(
-                ["git", "-C", str(root), "ls-files", "--error-unmatch", ".env"],
+                safe_git_read_cmd("git", root, "ls-files", "--error-unmatch", "--", ".env"),
                 capture_output=True,
                 timeout=10,
+                env=safe_git_env(),
             )
             tracked = proc.returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -161,46 +172,47 @@ def _check_env_hygiene(root: pathlib.Path) -> PostureCheck:
 
 
 def _check_secret_scanning(root: pathlib.Path) -> PostureCheck:
-    pre_commit = root / ".pre-commit-config.yaml"
-    if pre_commit.is_file():
-        text = strip_yaml_comments(pre_commit.read_text(encoding="utf-8", errors="ignore")).lower()
+    pc_raw = safe_read_text(root / ".pre-commit-config.yaml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if pc_raw is not None:
+        text = strip_yaml_comments(pc_raw).lower()
         if "gitleaks" in text or "detect-secrets" in text or "trufflehog" in text:
             return PostureCheck("POSTURE-SECRETS", True, 3, "Secret scanner declared in .pre-commit-config.yaml.")
-    pre_push = root / ".githooks" / "pre-push"
-    if pre_push.is_file():
-        text = strip_yaml_comments(pre_push.read_text(encoding="utf-8", errors="ignore"))
+    pp_raw = safe_read_text(root / ".githooks" / "pre-push", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if pp_raw is not None:
+        text = strip_yaml_comments(pp_raw)
         if "gitleaks" in text:
             return PostureCheck("POSTURE-SECRETS", True, 3, "gitleaks guard present in .githooks/pre-push.")
     return PostureCheck("POSTURE-SECRETS", False, 3, "No secret scanner (e.g. gitleaks) wired in hooks.")
 
 
 def _check_sast_configured(root: pathlib.Path) -> PostureCheck:
-    ruff_toml = root / "ruff.toml"
-    if ruff_toml.is_file():
+    ruff_raw = safe_read_text(root / "ruff.toml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if ruff_raw is not None:
         try:
-            data = tomllib.loads(ruff_toml.read_text(encoding="utf-8"))
+            data = tomllib.loads(ruff_raw)
             selected = data.get("lint", {}).get("select", [])
-            if any(rule == "S" or str(rule).startswith("S") for rule in selected):
+            if isinstance(selected, list) and any(rule == "S" or str(rule).startswith("S") for rule in selected):
                 return PostureCheck("POSTURE-SAST", True, 3, "Ruff Bandit ('S') rules enabled in ruff.toml.")
         except tomllib.TOMLDecodeError:
             pass
 
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
+    pyp_raw = safe_read_text(root / "pyproject.toml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if pyp_raw is not None:
         try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            data = tomllib.loads(pyp_raw)
             selected = data.get("tool", {}).get("ruff", {}).get("lint", {}).get("select", [])
-            if any(rule == "S" or str(rule).startswith("S") for rule in selected):
+            if isinstance(selected, list) and any(rule == "S" or str(rule).startswith("S") for rule in selected):
                 return PostureCheck("POSTURE-SAST", True, 3, "Ruff Bandit ('S') rules enabled in pyproject.toml.")
-            if "bandit" in data.get("tool", {}):
+            tool_tbl = data.get("tool", {})
+            if isinstance(tool_tbl, dict) and "bandit" in tool_tbl:
                 return PostureCheck("POSTURE-SAST", True, 3, "Bandit configured in pyproject.toml.")
         except tomllib.TOMLDecodeError:
             pass
 
-    cargo_toml = root / "Cargo.toml"
-    if cargo_toml.is_file():
+    cargo_raw = safe_read_text(root / "Cargo.toml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if cargo_raw is not None:
         try:
-            cdata = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+            cdata = tomllib.loads(cargo_raw)
             has_clippy_table = bool(
                 cdata.get("lints", {}).get("clippy")
                 or cdata.get("workspace", {}).get("lints", {}).get("clippy")
@@ -210,34 +222,44 @@ def _check_sast_configured(root: pathlib.Path) -> PostureCheck:
         except tomllib.TOMLDecodeError:
             pass
         for wf in _workflow_files(root):
-            if "clippy" in strip_yaml_comments(wf.read_text(encoding="utf-8", errors="ignore")):
+            wf_raw = safe_read_text(wf, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+            if wf_raw is not None and "clippy" in strip_yaml_comments(wf_raw):
                 return PostureCheck("POSTURE-SAST", True, 3, f"cargo clippy enforced in {wf.name}.")
 
-    pre_commit = root / ".pre-commit-config.yaml"
-    if pre_commit.is_file() and "ai-sec-gate" in strip_yaml_comments(pre_commit.read_text(encoding="utf-8", errors="ignore")):
+    pc_raw = safe_read_text(root / ".pre-commit-config.yaml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if pc_raw is not None and "ai-sec-gate" in strip_yaml_comments(pc_raw):
         return PostureCheck("POSTURE-SAST", True, 3, "ai-sec-gate wired in .pre-commit-config.yaml.")
 
     for js_cfg in ("eslint.config.js", "eslint.config.mjs", ".eslintrc.json", ".eslintrc.js", "biome.json"):
-        if (root / js_cfg).is_file():
+        if is_confined_regular_file(root, root / js_cfg):
             return PostureCheck("POSTURE-SAST", True, 3, f"JS/TS static analyzer configured ({js_cfg}).")
 
     for go_cfg in (".golangci.yml", ".golangci.yaml"):
-        if (root / go_cfg).is_file():
+        if is_confined_regular_file(root, root / go_cfg):
             return PostureCheck("POSTURE-SAST", True, 3, f"Go static analyzer configured ({go_cfg}).")
-    if (root / "go.mod").is_file():
+    if is_confined_regular_file(root, root / "go.mod"):
         for wf in _workflow_files(root):
-            wf_text = strip_yaml_comments(wf.read_text(encoding="utf-8", errors="ignore"))
-            if "gosec" in wf_text or "golangci-lint" in wf_text:
-                return PostureCheck("POSTURE-SAST", True, 3, f"Go SAST configured in {wf.name}.")
+            wf_raw = safe_read_text(wf, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+            if wf_raw is not None:
+                wf_text = strip_yaml_comments(wf_raw)
+                if "gosec" in wf_text or "golangci-lint" in wf_text:
+                    return PostureCheck("POSTURE-SAST", True, 3, f"Go SAST configured in {wf.name}.")
 
     return PostureCheck("POSTURE-SAST", False, 3, "No SAST rule set (Ruff 'S', Clippy lints, ESLint/Biome, golangci-lint/gosec, or ai-sec-gate hook) configured.")
 
 
 def _workflow_files(root: pathlib.Path) -> list[pathlib.Path]:
-    wf_dir = root / ".github" / "workflows"
-    if not wf_dir.is_dir():
+    gh_dir = root / ".github"
+    wf_dir = gh_dir / "workflows"
+    if (
+        gh_dir.is_symlink()
+        or wf_dir.is_symlink()
+        or not wf_dir.is_dir()
+        or not is_confined_path(root, wf_dir)
+    ):
         return []
-    return sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+    candidates = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+    return [wf for wf in candidates if is_confined_regular_file(root, wf)]
 
 
 def _check_ci_sha_pinning(root: pathlib.Path, sha_len: int) -> PostureCheck:
@@ -248,7 +270,9 @@ def _check_ci_sha_pinning(root: pathlib.Path, sha_len: int) -> PostureCheck:
     unpinned: list[str] = []
     hex_re = re.compile(rf"^[0-9a-f]{{{sha_len}}}$")
     for wf in workflows:
-        text = wf.read_text(encoding="utf-8", errors="ignore")
+        text = safe_read_text(wf, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+        if text is None:
+            continue
         for match in USES_RE.finditer(text):
             ref = match.group(1).strip("'\"")
             if ref.startswith("./"):
@@ -287,7 +311,10 @@ def _check_ci_dep_audit(root: pathlib.Path) -> PostureCheck:
     )
     action_audit_re = re.compile(r"with-deps-audit\s*:\s*['\"]?true['\"]?", re.IGNORECASE)
     for wf in workflows:
-        text = strip_yaml_comments(wf.read_text(encoding="utf-8", errors="ignore"))
+        wf_raw = safe_read_text(wf, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+        if wf_raw is None:
+            continue
+        text = strip_yaml_comments(wf_raw)
         for tok in audit_tokens:
             if tok in text:
                 return PostureCheck("POSTURE-DEP-AUDIT", True, 4, f"CI dependency audit ('{tok}') found in {wf.name}.")

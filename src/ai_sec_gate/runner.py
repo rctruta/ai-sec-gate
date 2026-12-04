@@ -19,6 +19,7 @@ from ai_sec_gate.models import (
 )
 from ai_sec_gate.posture import evaluate_posture
 from ai_sec_gate.prover import run_active_probes
+from ai_sec_gate.safety import MAX_SOURCE_FILE_BYTES, safe_read_text, strip_ansi_and_controls
 
 SECRET_SNIPPET_RULES = frozenset({"MCP-SECRET-001", "PY-CRED-001", "JS-CRED-001", "GO-CRED-001"})
 _QUOTED_LIT_RE = re.compile(r"""(['"])([^'"\n]{6,})\1""")
@@ -30,19 +31,15 @@ def _build_snippet(
     file_cache: dict[str, list[str] | None],
     *,
     context: int = 2,
+    redact_whole_file: bool = False,
+    secret_lines: set[int] | None = None,
 ) -> str:
     """Extract an annotated ±context code snippet for a finding, redacting literals on secret rules."""
     if finding.line <= 0 or not finding.path:
         return ""
     if finding.path not in file_cache:
-        full = (root / finding.path).resolve()
-        try:
-            if not full.is_relative_to(root) or not full.is_file():
-                file_cache[finding.path] = None
-            else:
-                file_cache[finding.path] = full.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except OSError:
-            file_cache[finding.path] = None
+        text = safe_read_text(root / finding.path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+        file_cache[finding.path] = text.splitlines() if text is not None else None
 
     lines = file_cache[finding.path]
     if not lines or finding.line > len(lines):
@@ -51,11 +48,12 @@ def _build_snippet(
     start = max(1, finding.line - context)
     end = min(len(lines), finding.line + context)
     width = len(str(end))
-    redact = finding.rule_id in SECRET_SNIPPET_RULES
+    redact_all = redact_whole_file or (finding.rule_id in SECRET_SNIPPET_RULES)
     out: list[str] = []
     for ln in range(start, end + 1):
-        text = lines[ln - 1]
-        if redact and ln == finding.line:
+        text = strip_ansi_and_controls(lines[ln - 1], allow_newlines=False)
+        near_secret = bool(secret_lines) and any(abs(ln - sl) <= context for sl in secret_lines)
+        if redact_all or near_secret:
             text = _QUOTED_LIT_RE.sub(r'\1[REDACTED]\1', text)
         if len(text) > 140:
             text = text[:137] + "..."
@@ -106,6 +104,15 @@ def _apply_path_context(
 
 def _enrich_snippets(root: pathlib.Path, adapter_results: list[AdapterResult]) -> None:
     file_cache: dict[str, list[str] | None] = {}
+    secret_lines_by_path: dict[str, set[int]] = {}
+    redact_whole_files: set[str] = set()
+    for res in adapter_results:
+        for f in res.findings:
+            if f.rule_id in SECRET_SNIPPET_RULES:
+                secret_lines_by_path.setdefault(f.path, set()).add(f.line)
+                if f.rule_id == "MCP-SECRET-001":
+                    redact_whole_files.add(f.path)
+
     for res in adapter_results:
         if not res.findings:
             continue
@@ -114,7 +121,18 @@ def _enrich_snippets(root: pathlib.Path, adapter_results: list[AdapterResult]) -
             if f.snippet:
                 enriched.append(f)
             else:
-                enriched.append(replace(f, snippet=_build_snippet(root, f, file_cache)))
+                enriched.append(
+                    replace(
+                        f,
+                        snippet=_build_snippet(
+                            root,
+                            f,
+                            file_cache,
+                            redact_whole_file=f.path in redact_whole_files,
+                            secret_lines=secret_lines_by_path.get(f.path),
+                        ),
+                    )
+                )
         res.findings = enriched
 
 
@@ -211,6 +229,7 @@ def evaluate_repository(
     write_baseline_path: pathlib.Path | None = None,
     only_rules: list[str] | None = None,
     only_posture: list[str] | None = None,
+    trust_repo_config: bool = True,
 ) -> SecurityReport:
     resolved_target = target.resolve()
     is_single_file = resolved_target.is_file()
@@ -222,7 +241,7 @@ def evaluate_repository(
     else:
         root = resolved_target
 
-    cfg = load_config(root)
+    cfg = load_config(root, trust_repo_config=trust_repo_config)
     l1_rules = set(cfg["posture"].get("level_1_rules", []))
 
     # Determine which phases run in full vs targeted mode

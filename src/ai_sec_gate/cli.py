@@ -13,6 +13,7 @@ from ai_sec_gate.posture import POSTURE_CHECK_IDS, normalize_posture_filters
 from ai_sec_gate.remote import RemoteTargetError, acquire_remote_target, is_remote_target
 from ai_sec_gate.reporter import format_all_rules, format_markdown_report, format_rule_explanation
 from ai_sec_gate.runner import evaluate_repository, normalize_rule_filters
+from ai_sec_gate.safety import sanitize_terminal
 
 
 def _find_ancestor_git_root(target: pathlib.Path) -> pathlib.Path | None:
@@ -30,18 +31,19 @@ def _format_text(
     *,
     targeted_label: str | None = None,
 ) -> str:
-    lines: list[str] = [f"ai-sec-gate report: {report.target}"]
+    lines: list[str] = [f"ai-sec-gate report: {sanitize_terminal(report.target)}"]
     if targeted_label:
         passed = len(report.findings) == 0 and all(p.passed for p in report.posture)
         status = "PASS" if passed else "FAIL"
-        lines.append(f"Targeted check ({targeted_label}): {status}")
+        lines.append(f"Targeted check ({sanitize_terminal(targeted_label)}): {status}")
     else:
         lines.append(f"Maturity: Level {int(report.level)} ({report.level.name})")
         ancestor_git = None if is_remote_target(report.target) else _find_ancestor_git_root(pathlib.Path(report.target))
         if ancestor_git is not None:
+            safe_git_root = sanitize_terminal(str(ancestor_git))
             lines.append(
-                f"  note: target is a subdirectory of git repo {ancestor_git}; "
-                f"run 'ai-sec-gate check {ancestor_git}' for repository posture checks and --prove."
+                f"  note: target is a subdirectory of git repo {safe_git_root}; "
+                f"run 'ai-sec-gate check {safe_git_root}' for repository posture checks and --prove."
             )
         elif report.level == MaturityLevel.LEVEL_3_HARDENED and not report.probes and not report.findings:
             if all(p.passed for p in report.posture):
@@ -64,7 +66,7 @@ def _format_text(
         lines.append("Posture checks:")
         for p in report.posture:
             mark = "PASS" if p.passed else "FAIL"
-            lines.append(f"  [{mark}] {p.check_id} (L{p.required_for_level}): {p.detail}")
+            lines.append(f"  [{mark}] {p.check_id} (L{p.required_for_level}): {sanitize_terminal(p.detail)}")
 
     detected = [a for a in report.adapters if a.detected]
     if detected:
@@ -73,14 +75,17 @@ def _format_text(
         for a in detected:
             lines.append(f"  - {a.language}: {a.files_scanned} file(s) scanned, {len(a.findings)} finding(s)")
             for note in a.notes:
-                lines.append(f"      note: {note}")
+                lines.append(f"      note: {sanitize_terminal(note)}")
 
     if report.findings:
         lines.append("")
         lines.append(f"Findings ({len(report.findings)}):")
         for f in report.findings:
-            lines.append(f"  [{f.severity}] {f.rule_id} {f.path}:{f.line} — {f.message}")
-            lines.append(f"      fix: {f.remediation}")
+            lines.append(
+                f"  [{sanitize_terminal(str(f.severity))}] {sanitize_terminal(f.rule_id)} "
+                f"{sanitize_terminal(f.path)}:{f.line} — {sanitize_terminal(f.message)}"
+            )
+            lines.append(f"      fix: {sanitize_terminal(f.remediation)}")
 
     if report.suppressed_count:
         lines.append("")
@@ -93,7 +98,9 @@ def _format_text(
         lines.append("Active hook probes:")
         for pr in report.probes:
             mark = "BLOCKED" if pr.blocked else "MISSED"
-            lines.append(f"  [{mark}] {pr.probe_id}: {pr.description} ({pr.detail})")
+            lines.append(
+                f"  [{mark}] {sanitize_terminal(pr.probe_id)}: {sanitize_terminal(pr.description)} ({sanitize_terminal(pr.detail)})"
+            )
 
     return "\n".join(lines)
 
@@ -237,7 +244,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         explained = format_rule_explanation(args.rule_id)
         if explained is None:
-            print(f"Error: unknown rule ID '{args.rule_id}'. Run 'ai-sec-gate explain --all' to list known rules.", file=sys.stderr)
+            print(
+                f"Error: unknown rule ID '{sanitize_terminal(args.rule_id)}'. Run 'ai-sec-gate explain --all' to list known rules.",
+                file=sys.stderr,
+            )
             return 2
         print(explained)
         return 0
@@ -275,27 +285,38 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if getattr(args, "with_clippy", False):
+            print(
+                "Error: refusing to run --with-clippy against a remote target; Cargo executes "
+                "build.rs scripts and proc-macros during clippy.",
+                file=sys.stderr,
+            )
+            return 2
+        if getattr(args, "with_deps_audit", False):
+            print(
+                "Error: refusing to run --with-deps-audit against a remote target; ecosystem "
+                "auditors can invoke repository-supplied toolchains or config plugins. "
+                "Clone and inspect the repository locally before running --with-deps-audit.",
+                file=sys.stderr,
+            )
+            return 2
         try:
             with acquire_remote_target(raw_target) as (scan_root, display_target):
-                scan_cfg = load_config(scan_root).get("scan", {})
-                if getattr(args, "min_level", None) is None and "min_level" in scan_cfg:
-                    effective_min_level = int(scan_cfg["min_level"])
-                if getattr(args, "max_snippets", None) is None and "max_snippets" in scan_cfg:
-                    effective_max_snippets = int(scan_cfg["max_snippets"])
                 report = evaluate_repository(
                     scan_root,
-                    with_deps_audit=args.with_deps_audit,
-                    with_clippy=args.with_clippy,
+                    with_deps_audit=False,
+                    with_clippy=False,
                     no_external_sast=args.no_external_sast,
                     run_probes=False,
                     baseline_path=baseline_arg,
                     write_baseline_path=write_baseline_arg,
                     only_rules=rule_filters or None,
                     only_posture=posture_filters,
+                    trust_repo_config=False,
                 )
                 report.target = display_target
         except RemoteTargetError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Error: {sanitize_terminal(str(exc))}", file=sys.stderr)
             return 2
         if targeted_parts:
             min_ok = len(report.findings) == 0 and all(p.passed for p in report.posture)

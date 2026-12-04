@@ -8,6 +8,7 @@ import subprocess
 from typing import Any
 
 from ai_sec_gate.models import AdapterResult
+from ai_sec_gate.safety import is_confined_regular_file, safe_git_env, safe_git_read_cmd
 
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
     {
@@ -90,9 +91,10 @@ def _git_visible_files(root: pathlib.Path) -> list[pathlib.Path] | None:
         return None
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            safe_git_read_cmd("git", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"),
             capture_output=True,
             timeout=15,
+            env=safe_git_env(),
         )
         if proc.returncode != 0:
             return None
@@ -105,7 +107,7 @@ def _git_visible_files(root: pathlib.Path) -> list[pathlib.Path] | None:
             continue
         rel = raw.decode("utf-8", errors="ignore")
         p = root / rel
-        if p.is_file() and not p.is_symlink():
+        if is_confined_regular_file(root, p, allow_symlinks=False):
             out.append(p)
     return sorted(out)
 
@@ -135,9 +137,8 @@ def iter_repo_files(
         )
         for fname in sorted(filenames):
             entry = cur / fname
-            if entry.is_symlink():
-                continue
-            matched.append(entry)
+            if is_confined_regular_file(root, entry, allow_symlinks=False):
+                matched.append(entry)
     return matched
 
 
@@ -161,7 +162,7 @@ def has_repo_files(
     if not root.is_dir():
         return False
     for fname in filenames:
-        if (root / fname).is_file():
+        if is_confined_regular_file(root, root / fname):
             return True
     name_set = set(filenames)
     ign = set(ignore_dirs)

@@ -19,6 +19,12 @@ from ai_sec_gate.adapters.base import (
 )
 from ai_sec_gate.models import AdapterResult, Finding
 from ai_sec_gate.redos import analyze_regex_redos
+from ai_sec_gate.safety import (
+    MAX_CONFIG_FILE_BYTES,
+    MAX_SOURCE_FILE_BYTES,
+    is_confined_regular_file,
+    safe_read_text,
+)
 
 LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
 IDENT_RE = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b")
@@ -207,10 +213,13 @@ def _compute_line_fn_scopes(st_lines: list[str]) -> list[set[str]]:
     return scopes_per_line
 
 
-def _package_json_has_dependencies(pkg_path: pathlib.Path) -> bool:
+def _package_json_has_dependencies(pkg_path: pathlib.Path, *, root: pathlib.Path | None = None) -> bool:
+    raw = safe_read_text(pkg_path, root=root, max_bytes=MAX_CONFIG_FILE_BYTES, errors="strict")
+    if raw is None:
+        return True
     try:
-        data = json.loads(pkg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw)
+    except json.JSONDecodeError:
         return True
     if not isinstance(data, dict):
         return True
@@ -225,8 +234,10 @@ def _has_lockfile_in_ancestors(pkg_dir: pathlib.Path, root: pathlib.Path) -> boo
     """Return True if any supported JS lockfile exists in `pkg_dir` or an ancestor up to `root`."""
     resolved_root = root.resolve()
     cur = pkg_dir.resolve()
+    if not cur.is_relative_to(resolved_root):
+        return False
     while True:
-        if any((cur / lf).is_file() for lf in LOCKFILES):
+        if any(is_confined_regular_file(resolved_root, cur / lf) for lf in LOCKFILES):
             return True
         if cur == resolved_root or cur.parent == cur:
             return False
@@ -260,7 +271,7 @@ class JavaScriptAdapter(LanguageAdapter):
         result = AdapterResult(language=self.language, detected=True, files_scanned=len(js_files))
 
         for pkg_path in pkg_manifests:
-            if _package_json_has_dependencies(pkg_path) and not _has_lockfile_in_ancestors(pkg_path.parent, root):
+            if _package_json_has_dependencies(pkg_path, root=root) and not _has_lockfile_in_ancestors(pkg_path.parent, root):
                 rel_pkg = pkg_path.relative_to(root).as_posix()
                 result.findings.append(
                     Finding(
@@ -279,9 +290,8 @@ class JavaScriptAdapter(LanguageAdapter):
             rel = path.relative_to(root).as_posix()
             if _is_js_test_or_minified(rel, path.name):
                 continue
-            try:
-                raw = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            raw = safe_read_text(path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+            if raw is None:
                 continue
             if len(raw) > 65_536 and (len(raw) // max(1, raw.count("\n") + 1)) > 500:
                 skipped_minified += 1
@@ -306,7 +316,7 @@ class JavaScriptAdapter(LanguageAdapter):
         js_suffixes = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
         if file_path.name == "package.json":
             result = AdapterResult(language=self.language, detected=True, files_scanned=1)
-            if _package_json_has_dependencies(file_path) and not _has_lockfile_in_ancestors(file_path.parent, root):
+            if _package_json_has_dependencies(file_path, root=root) and not _has_lockfile_in_ancestors(file_path.parent, root):
                 rel_pkg = file_path.relative_to(root).as_posix()
                 result.findings.append(
                     Finding(
@@ -326,9 +336,8 @@ class JavaScriptAdapter(LanguageAdapter):
         result = AdapterResult(language=self.language, detected=True, files_scanned=1)
         if _is_js_test_or_minified(rel, file_path.name):
             return result
-        try:
-            raw = file_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        raw = safe_read_text(file_path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+        if raw is None:
             return result
         result.findings.extend(self._scan_js_source(rel, raw, cfg))
         return result
@@ -590,15 +599,15 @@ class JavaScriptAdapter(LanguageAdapter):
         return findings
 
     def _run_js_audit(self, root: pathlib.Path, result: AdapterResult) -> None:
-        if (root / "package-lock.json").is_file() and shutil.which("npm"):
+        if is_confined_regular_file(root, root / "package-lock.json") and shutil.which("npm"):
             self._run_npm_like_audit(
                 root, result, [shutil.which("npm") or "npm", "audit", "--json", "--audit-level=high"], "package-lock.json"
             )
-        elif (root / "pnpm-lock.yaml").is_file() and shutil.which("pnpm"):
+        elif is_confined_regular_file(root, root / "pnpm-lock.yaml") and shutil.which("pnpm"):
             self._run_npm_like_audit(
                 root, result, [shutil.which("pnpm") or "pnpm", "audit", "--json", "--audit-level", "high"], "pnpm-lock.yaml"
             )
-        elif (root / "yarn.lock").is_file() and shutil.which("yarn"):
+        elif is_confined_regular_file(root, root / "yarn.lock") and shutil.which("yarn"):
             self._run_yarn_audit(root, result)
         else:
             result.notes.append("JS dependency audit skipped (requires npm/pnpm/yarn and matching lockfile).")

@@ -19,6 +19,11 @@ from ai_sec_gate.adapters.base import (
 )
 from ai_sec_gate.models import AdapterResult, Finding
 from ai_sec_gate.redos import analyze_regex_redos
+from ai_sec_gate.safety import (
+    MAX_CONFIG_FILE_BYTES,
+    MAX_SOURCE_FILE_BYTES,
+    safe_read_text,
+)
 
 TOY_CIPHER_FN_HINTS = ("caesar", "cipher", "encrypt", "obfuscate", "rot13")
 RE_CALL_NAMES = frozenset({"compile", "search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer"})
@@ -1194,15 +1199,18 @@ def _base_class_name(expr: ast.expr) -> str | None:
 def _parse_cached_ast(
     file_path: pathlib.Path,
     ast_cache: dict[pathlib.Path, ast.Module | None],
+    *,
+    root: pathlib.Path | None = None,
 ) -> ast.Module | None:
     if file_path not in ast_cache:
-        try:
-            ast_cache[file_path] = ast.parse(
-                file_path.read_text(encoding="utf-8", errors="ignore"),
-                filename=str(file_path),
-            )
-        except (OSError, SyntaxError):
+        src = safe_read_text(file_path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+        if src is None:
             ast_cache[file_path] = None
+        else:
+            try:
+                ast_cache[file_path] = ast.parse(src, filename=str(file_path))
+            except (SyntaxError, ValueError, RecursionError):
+                ast_cache[file_path] = None
     return ast_cache[file_path]
 
 
@@ -1293,33 +1301,27 @@ def _has_s_rule(selected: Any) -> bool:
 
 def _ruff_s_wired_in_precommit(root: pathlib.Path) -> bool:
     """Return True if .pre-commit-config.yaml runs ruff-check and Ruff config selects 'S'."""
-    pre_commit = root / ".pre-commit-config.yaml"
-    if not pre_commit.is_file():
-        return False
-    try:
-        pc_text = pre_commit.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return False
-    if not PRECOMMIT_RUFF_RE.search(pc_text):
+    pc_text = safe_read_text(root / ".pre-commit-config.yaml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if pc_text is None or not PRECOMMIT_RUFF_RE.search(pc_text):
         return False
 
-    ruff_toml = root / "ruff.toml"
-    if ruff_toml.is_file():
+    ruff_raw = safe_read_text(root / "ruff.toml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if ruff_raw is not None:
         try:
-            data = tomllib.loads(ruff_toml.read_text(encoding="utf-8"))
+            data = tomllib.loads(ruff_raw)
             if _has_s_rule(data.get("lint", {}).get("select")) or _has_s_rule(data.get("select")):
                 return True
-        except (OSError, tomllib.TOMLDecodeError):
+        except tomllib.TOMLDecodeError:
             pass
 
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
+    pyp_raw = safe_read_text(root / "pyproject.toml", root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+    if pyp_raw is not None:
         try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            data = tomllib.loads(pyp_raw)
             ruff_cfg = data.get("tool", {}).get("ruff", {})
             if _has_s_rule(ruff_cfg.get("lint", {}).get("select")) or _has_s_rule(ruff_cfg.get("select")):
                 return True
-        except (OSError, tomllib.TOMLDecodeError):
+        except tomllib.TOMLDecodeError:
             pass
 
     return False
@@ -1351,13 +1353,15 @@ class PythonAdapter(LanguageAdapter):
         for path in py_files:
             rel = path.relative_to(root).as_posix()
             is_test = _is_python_test_path(rel, path.name)
-            try:
-                source = path.read_text(encoding="utf-8", errors="ignore")
-                tree = ast.parse(source, filename=rel)
-            except (OSError, SyntaxError):
+            source = safe_read_text(path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+            if source is None:
                 continue
-            visitor = _SecurityASTVisitor(rel, cfg, is_test_file=is_test)
-            visitor.visit(tree)
+            try:
+                tree = ast.parse(source, filename=rel)
+                visitor = _SecurityASTVisitor(rel, cfg, is_test_file=is_test)
+                visitor.visit(tree)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
             result.findings.extend(visitor.findings)
 
         if no_external_sast:
@@ -1382,13 +1386,15 @@ class PythonAdapter(LanguageAdapter):
         rel = file_path.relative_to(root).as_posix()
         is_test = _is_python_test_path(rel, file_path.name)
         result = AdapterResult(language=self.language, detected=True, files_scanned=1)
-        try:
-            source = file_path.read_text(encoding="utf-8", errors="ignore")
-            tree = ast.parse(source, filename=rel)
-        except (OSError, SyntaxError):
+        source = safe_read_text(file_path, root=root, max_bytes=MAX_SOURCE_FILE_BYTES)
+        if source is None:
             return result
-        visitor = _SecurityASTVisitor(rel, cfg, is_test_file=is_test)
-        visitor.visit(tree)
+        try:
+            tree = ast.parse(source, filename=rel)
+            visitor = _SecurityASTVisitor(rel, cfg, is_test_file=is_test)
+            visitor.visit(tree)
+        except (SyntaxError, ValueError, RecursionError):
+            return result
         result.findings.extend(visitor.findings)
         if not no_external_sast and not _ruff_s_wired_in_precommit(root):
             self._run_ruff_bandit(root, [file_path], result)
@@ -1405,18 +1411,37 @@ class PythonAdapter(LanguageAdapter):
             result.notes.append("ruff not found on PATH; external S-rule scan skipped.")
             return
         rel_targets = [p.relative_to(root).as_posix() for p in py_files]
-        try:
-            proc = subprocess.run(
-                [ruff_bin, "check", "--select", "S", "--ignore", "S101,S603,S607", "--output-format", "json", "--", *rel_targets],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            items = json.loads(proc.stdout) if proc.stdout.strip() else []
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-            result.notes.append("ruff S-rule scan failed to parse output.")
-            return
+        items: list[dict[str, Any]] = []
+        batch_size = 200
+        for start in range(0, len(rel_targets), batch_size):
+            batch = rel_targets[start : start + batch_size]
+            try:
+                proc = subprocess.run(
+                    [
+                        ruff_bin,
+                        "check",
+                        "--isolated",
+                        "--no-cache",
+                        "--select",
+                        "S",
+                        "--ignore",
+                        "S101,S603,S607",
+                        "--output-format",
+                        "json",
+                        "--",
+                        *batch,
+                    ],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                batch_items = json.loads(proc.stdout) if proc.stdout.strip() else []
+                if isinstance(batch_items, list):
+                    items.extend(batch_items)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                result.notes.append("ruff S-rule scan failed to parse output.")
+                return
 
         seen_lines = {(f.path, f.line) for f in result.findings}
         ast_cache: dict[pathlib.Path, ast.Module | None] = {}
@@ -1451,8 +1476,9 @@ class PythonAdapter(LanguageAdapter):
     def _run_pip_audit(self, root: pathlib.Path, result: AdapterResult) -> None:
         uv_bin = shutil.which("uv")
         uvx_bin = shutil.which("uvx")
-        venv_py = root / ".venv" / "bin" / "python"
-        if not (uv_bin and uvx_bin and venv_py.is_file()):
+        venv_dir = root / ".venv"
+        venv_py = venv_dir / "bin" / "python"
+        if not (uv_bin and uvx_bin and not venv_dir.is_symlink() and venv_py.is_file()):
             result.notes.append("pip-audit skipped (requires uv, uvx, and target .venv).")
             return
 
