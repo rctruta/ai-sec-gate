@@ -9,9 +9,10 @@ import sys
 from ai_sec_gate import __version__
 from ai_sec_gate.config import load_config
 from ai_sec_gate.models import MaturityLevel, SecurityReport
+from ai_sec_gate.posture import POSTURE_CHECK_IDS, normalize_posture_filters
 from ai_sec_gate.remote import RemoteTargetError, acquire_remote_target, is_remote_target
 from ai_sec_gate.reporter import format_all_rules, format_markdown_report, format_rule_explanation
-from ai_sec_gate.runner import evaluate_repository
+from ai_sec_gate.runner import evaluate_repository, normalize_rule_filters
 
 
 def _find_ancestor_git_root(target: pathlib.Path) -> pathlib.Path | None:
@@ -24,38 +25,46 @@ def _find_ancestor_git_root(target: pathlib.Path) -> pathlib.Path | None:
     return None
 
 
-def _format_text(report: SecurityReport) -> str:
-    lines: list[str] = [
-        f"ai-sec-gate report: {report.target}",
-        f"Maturity: Level {int(report.level)} ({report.level.name})",
-    ]
-    ancestor_git = None if is_remote_target(report.target) else _find_ancestor_git_root(pathlib.Path(report.target))
-    if ancestor_git is not None:
-        lines.append(
-            f"  note: target is a subdirectory of git repo {ancestor_git}; "
-            f"run 'ai-sec-gate check {ancestor_git}' for repository posture checks and --prove."
-        )
-    elif report.level == MaturityLevel.LEVEL_3_HARDENED and not report.probes and not report.findings:
-        if all(p.passed for p in report.posture):
-            lines.append("  tip: pass --prove to verify active git hooks and reach Level 4 (LEVEL_4_VERIFIED).")
-        else:
-            lines.append("  tip: add CI dependency auditing and pass --prove to reach Level 4 (LEVEL_4_VERIFIED).")
-    elif report.level == MaturityLevel.LEVEL_2_NAIVE:
-        l3_failing = [p.check_id for p in report.posture if p.required_for_level <= 3 and not p.passed]
-        if report.findings and not l3_failing:
-            all_posture_ok = all(p.passed for p in report.posture)
-            probes_ok = bool(report.probes) and all(pr.blocked for pr in report.probes)
-            next_lvl = "Level 4 (LEVEL_4_VERIFIED)" if (all_posture_ok and probes_ok) else "Level 3 (LEVEL_3_HARDENED)"
-            lines.append(f"  tip: fix the {len(report.findings)} finding(s) above to reach {next_lvl}.")
-        elif not report.findings and l3_failing:
-            ids = ", ".join(l3_failing)
-            lines.append(f"  tip: resolve failing posture check(s) ({ids}) to reach Level 3 (LEVEL_3_HARDENED).")
+def _format_text(
+    report: SecurityReport,
+    *,
+    targeted_label: str | None = None,
+) -> str:
+    lines: list[str] = [f"ai-sec-gate report: {report.target}"]
+    if targeted_label:
+        passed = len(report.findings) == 0 and all(p.passed for p in report.posture)
+        status = "PASS" if passed else "FAIL"
+        lines.append(f"Targeted check ({targeted_label}): {status}")
+    else:
+        lines.append(f"Maturity: Level {int(report.level)} ({report.level.name})")
+        ancestor_git = None if is_remote_target(report.target) else _find_ancestor_git_root(pathlib.Path(report.target))
+        if ancestor_git is not None:
+            lines.append(
+                f"  note: target is a subdirectory of git repo {ancestor_git}; "
+                f"run 'ai-sec-gate check {ancestor_git}' for repository posture checks and --prove."
+            )
+        elif report.level == MaturityLevel.LEVEL_3_HARDENED and not report.probes and not report.findings:
+            if all(p.passed for p in report.posture):
+                lines.append("  tip: pass --prove to verify active git hooks and reach Level 4 (LEVEL_4_VERIFIED).")
+            else:
+                lines.append("  tip: add CI dependency auditing and pass --prove to reach Level 4 (LEVEL_4_VERIFIED).")
+        elif report.level == MaturityLevel.LEVEL_2_NAIVE:
+            l3_failing = [p.check_id for p in report.posture if p.required_for_level <= 3 and not p.passed]
+            if report.findings and not l3_failing:
+                all_posture_ok = all(p.passed for p in report.posture)
+                probes_ok = bool(report.probes) and all(pr.blocked for pr in report.probes)
+                next_lvl = "Level 4 (LEVEL_4_VERIFIED)" if (all_posture_ok and probes_ok) else "Level 3 (LEVEL_3_HARDENED)"
+                lines.append(f"  tip: fix the {len(report.findings)} finding(s) above to reach {next_lvl}.")
+            elif not report.findings and l3_failing:
+                ids = ", ".join(l3_failing)
+                lines.append(f"  tip: resolve failing posture check(s) ({ids}) to reach Level 3 (LEVEL_3_HARDENED).")
 
-    lines.append("")
-    lines.append("Posture checks:")
-    for p in report.posture:
-        mark = "PASS" if p.passed else "FAIL"
-        lines.append(f"  [{mark}] {p.check_id} (L{p.required_for_level}): {p.detail}")
+    if report.posture:
+        lines.append("")
+        lines.append("Posture checks:")
+        for p in report.posture:
+            mark = "PASS" if p.passed else "FAIL"
+            lines.append(f"  [{mark}] {p.check_id} (L{p.required_for_level}): {p.detail}")
 
     detected = [a for a in report.adapters if a.detected]
     if detected:
@@ -103,7 +112,19 @@ def build_parser() -> argparse.ArgumentParser:
         "path",
         nargs="?",
         default=".",
-        help="Target local directory, HTTPS Git URL, 'github:owner/repo[@ref]', or 'pypi:<package>[==ver]'.",
+        help="Target local directory, single file, HTTPS Git URL, 'github:owner/repo[@ref]', or 'pypi:<package>[==ver]'.",
+    )
+    check_p.add_argument(
+        "--rule",
+        action="append",
+        metavar="RULE_ID",
+        help="Run only the specified rule ID(s) or prefix(es) (comma-separated or repeatable, e.g. --rule RS-UNSAFE-001 or --rule PY-DOS-001,PY-EXEC-001). Skips unrelated adapters and posture checks.",
+    )
+    check_p.add_argument(
+        "--posture",
+        action="append",
+        metavar="CHECK_ID",
+        help="Run only the specified posture check(s) (e.g. POSTURE-CI-SHA, CI-SHA, ENV, SECRETS, SAST, DEP-AUDIT, or all). Skips code scan unless --rule is also passed.",
     )
     check_p.add_argument(
         "--format",
@@ -226,6 +247,25 @@ def main(argv: list[str] | None = None) -> int:
     effective_min_level = args.min_level if getattr(args, "min_level", None) is not None else 3
     effective_max_snippets = args.max_snippets if getattr(args, "max_snippets", None) is not None else 5
 
+    rule_filters = normalize_rule_filters(getattr(args, "rule", None))
+    posture_filters: list[str] | None = None
+    if getattr(args, "posture", None):
+        valid_p, unknown_p = normalize_posture_filters(args.posture)
+        if unknown_p:
+            allowed = ", ".join(POSTURE_CHECK_IDS)
+            print(
+                f"Error: unknown posture check(s): {', '.join(unknown_p)}. Valid values: {allowed}, or 'all'.",
+                file=sys.stderr,
+            )
+            return 2
+        posture_filters = valid_p
+
+    targeted_parts: list[str] = []
+    if rule_filters:
+        targeted_parts.append(f"--rule {','.join(rule_filters)}")
+    if posture_filters:
+        targeted_parts.append(f"--posture {','.join(posture_filters)}")
+
     raw_target = args.path
     if is_remote_target(raw_target):
         if args.command == "prove" or getattr(args, "prove", False):
@@ -250,12 +290,17 @@ def main(argv: list[str] | None = None) -> int:
                     run_probes=False,
                     baseline_path=baseline_arg,
                     write_baseline_path=write_baseline_arg,
+                    only_rules=rule_filters or None,
+                    only_posture=posture_filters,
                 )
                 report.target = display_target
         except RemoteTargetError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        min_ok = int(report.level) >= effective_min_level and len(report.findings) == 0
+        if targeted_parts:
+            min_ok = len(report.findings) == 0 and all(p.passed for p in report.posture)
+        else:
+            min_ok = int(report.level) >= effective_min_level and len(report.findings) == 0
         args.max_snippets = effective_max_snippets
         _write_sidecar_outputs(report, args)
     else:
@@ -263,15 +308,22 @@ def main(argv: list[str] | None = None) -> int:
         if not target.exists():
             print(f"Error: target path '{raw_target}' does not exist.", file=sys.stderr)
             return 2
-        if not target.is_dir():
-            print(f"Error: target path '{raw_target}' is not a directory.", file=sys.stderr)
-            return 2
 
         if args.command == "prove":
+            if not target.is_dir():
+                print(f"Error: target path '{raw_target}' is not a directory.", file=sys.stderr)
+                return 2
             report = evaluate_repository(target, run_probes=True)
             min_ok = bool(report.probes) and all(p.blocked for p in report.probes) and len(report.findings) == 0
         else:
-            scan_cfg = load_config(target.resolve()).get("scan", {})
+            is_single_file = target.is_file()
+            if is_single_file:
+                if getattr(args, "prove", False):
+                    print("Error: --prove requires a git repository directory, not a single file.", file=sys.stderr)
+                    return 2
+                targeted_parts.insert(0, "single file")
+            cfg_root = target.resolve().parent if is_single_file else target.resolve()
+            scan_cfg = load_config(cfg_root).get("scan", {})
             if getattr(args, "min_level", None) is None and "min_level" in scan_cfg:
                 effective_min_level = int(scan_cfg["min_level"])
             if getattr(args, "max_snippets", None) is None and "max_snippets" in scan_cfg:
@@ -284,12 +336,18 @@ def main(argv: list[str] | None = None) -> int:
                 run_probes=args.prove,
                 baseline_path=baseline_arg,
                 write_baseline_path=write_baseline_arg,
+                only_rules=rule_filters or None,
+                only_posture=posture_filters,
             )
             probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
-            min_ok = int(report.level) >= effective_min_level and len(report.findings) == 0 and probes_ok
+            if targeted_parts:
+                min_ok = len(report.findings) == 0 and all(p.passed for p in report.posture) and probes_ok
+            else:
+                min_ok = int(report.level) >= effective_min_level and len(report.findings) == 0 and probes_ok
             args.max_snippets = effective_max_snippets
             _write_sidecar_outputs(report, args)
 
+    targeted_label = " · ".join(targeted_parts) if targeted_parts else None
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
     elif args.format == "shields":
@@ -305,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     else:
-        print(_format_text(report))
+        print(_format_text(report, targeted_label=targeted_label))
 
     return 0 if min_ok else 1
 

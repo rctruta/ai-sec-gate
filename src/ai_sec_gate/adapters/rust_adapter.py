@@ -241,6 +241,33 @@ class RustAdapter(LanguageAdapter):
             self._run_cargo_audit(root, result)
         return result
 
+    def scan_file(
+        self,
+        root: pathlib.Path,
+        file_path: pathlib.Path,
+        cfg: dict[str, Any],
+        *,
+        no_external_sast: bool = False,
+    ) -> AdapterResult | None:
+        if file_path.name == "Cargo.toml":
+            result = AdapterResult(language=self.language, detected=True, files_scanned=1)
+            result.findings.extend(self._check_cargo_manifest(root, file_path))
+            return result
+        if file_path.suffix.lower() != ".rs":
+            return None
+        rel = file_path.relative_to(root).as_posix()
+        result = AdapterResult(language=self.language, detected=True, files_scanned=1)
+        is_test = _is_rust_non_prod_path(rel)
+        try:
+            raw = file_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return result
+        prod_raw = raw if is_test else _blank_cfg_test_modules(raw)
+        structural = strip_c_comments(prod_raw, blank_strings=True, single_quote_strings=False)
+        if not is_test:
+            result.findings.extend(self._scan_rs_source(rel, prod_raw, structural, cfg))
+        return result
+
     def _check_cargo_manifest(self, root: pathlib.Path, manifest: pathlib.Path) -> list[Finding]:
         findings: list[Finding] = []
         rel = manifest.relative_to(root).as_posix()

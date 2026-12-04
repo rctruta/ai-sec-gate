@@ -1369,6 +1369,31 @@ class PythonAdapter(LanguageAdapter):
             self._run_pip_audit(root, result)
         return result
 
+    def scan_file(
+        self,
+        root: pathlib.Path,
+        file_path: pathlib.Path,
+        cfg: dict[str, Any],
+        *,
+        no_external_sast: bool = False,
+    ) -> AdapterResult | None:
+        if file_path.suffix.lower() != ".py":
+            return None
+        rel = file_path.relative_to(root).as_posix()
+        is_test = _is_python_test_path(rel, file_path.name)
+        result = AdapterResult(language=self.language, detected=True, files_scanned=1)
+        try:
+            source = file_path.read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source, filename=rel)
+        except (OSError, SyntaxError):
+            return result
+        visitor = _SecurityASTVisitor(rel, cfg, is_test_file=is_test)
+        visitor.visit(tree)
+        result.findings.extend(visitor.findings)
+        if not no_external_sast and not _ruff_s_wired_in_precommit(root):
+            self._run_ruff_bandit(root, [file_path], result)
+        return result
+
     def _run_ruff_bandit(
         self,
         root: pathlib.Path,

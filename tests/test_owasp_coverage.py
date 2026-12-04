@@ -390,3 +390,69 @@ def test_trust_boundary_path_context_severity_tiering(tmp_path: pathlib.Path) ->
     f_cred = by_key[("dev/release.py", "PY-CRED-001")]
     assert f_cred.severity == "HIGH"
     assert f_cred.context == "docs/tooling"
+
+
+def test_targeted_rule_posture_and_single_file_checks(tmp_path: pathlib.Path, capsys) -> None:
+    """Verify --rule, --posture, and single-file verification skip unrelated work and exit 0/1 cleanly."""
+    repo = tmp_path / "mixed_oss"
+    (repo / "src").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (repo / "src" / "lib.rs").write_text(
+        "pub fn bad(x: &[u8]) -> u8 {\n    unsafe { *x.get_unchecked(0) }\n}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "clean.rs").write_text(
+        "pub fn ok(x: &[u8]) -> u8 {\n    // SAFETY: caller checks non-empty\n    unsafe { *x.get_unchecked(0) }\n}\n",
+        encoding="utf-8",
+    )
+    (repo / "docs" / "helper.py").write_text(
+        'import re\nPAT = re.compile(r"```rust\\s*(.*?)```", re.DOTALL)\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "auth.py").write_text(
+        "import hashlib\ndef h(password: str):\n    return hashlib.sha256(password.encode()).hexdigest()\n",
+        encoding="utf-8",
+    )
+
+    # 1. Single-file scan on clean Rust file -> exit 0 (ignores missing repo posture & other buggy files!)
+    capsys.readouterr()
+    assert main(["check", str(repo / "src" / "clean.rs"), "--rule", "RS-UNSAFE-001"]) == 0
+    out_clean = capsys.readouterr().out
+    assert "Targeted check (single file · --rule RS-UNSAFE-001): PASS" in out_clean
+
+    # 2. Single-file scan on buggy Rust file -> exit 1 with RS-UNSAFE-001 only
+    assert main(["check", str(repo / "src" / "lib.rs"), "--rule", "RS-UNSAFE-001"]) == 1
+    out_bad = capsys.readouterr().out
+    assert "RS-UNSAFE-001" in out_bad
+    assert "PY-DOS-001" not in out_bad
+
+    # 3. Directory --rule RS-UNSAFE-001 runs ONLY rust adapter (skips python, agent-surface, and posture!)
+    capsys.readouterr()
+    assert main(["check", str(repo), "--rule", "RS-UNSAFE-001", "--format", "json"]) == 1
+    rs_json = json.loads(capsys.readouterr().out)
+    assert [a["language"] for a in rs_json["adapters"]] == ["rust"]
+    assert rs_json["posture"] == []
+    assert rs_json["summary"]["total_findings"] == 1
+
+    # 4. Prefix --rule PY-CRYPTO matches PY-CRYPTO-002 and ignores PY-DOS-001
+    capsys.readouterr()
+    assert main(["check", str(repo), "--rule", "PY-CRYPTO", "--no-external-sast", "--format", "json"]) == 1
+    py_json = json.loads(capsys.readouterr().out)
+    assert [a["language"] for a in py_json["adapters"]] == ["python"]
+    assert py_json["summary"]["total_findings"] == 1
+    assert py_json["adapters"][0]["findings"][0]["rule_id"] == "PY-CRYPTO-002"
+
+    # 5. --posture ENV (short alias!) skips ALL code adapters and passes as N/A (exit 0)
+    capsys.readouterr()
+    assert main(["check", str(repo), "--posture", "ENV", "--format", "json"]) == 0
+    p_json = json.loads(capsys.readouterr().out)
+    assert p_json["adapters"] == []
+    assert [p["check_id"] for p in p_json["posture"]] == ["POSTURE-ENV"]
+    assert p_json["posture"][0]["passed"] is True
+
+    # 6. --posture CI-SHA fails cleanly (exit 1) when no workflows exist; unknown posture -> exit 2
+    assert main(["check", str(repo), "--posture", "CI-SHA"]) == 1
+    capsys.readouterr()
+    assert main(["check", str(repo), "--posture", "NO-SUCH-POSTURE"]) == 2
+    assert "unknown posture check" in capsys.readouterr().err.lower()
