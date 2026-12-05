@@ -10,6 +10,8 @@ from typing import Any
 from ai_sec_gate.models import AdapterResult
 from ai_sec_gate.safety import is_confined_regular_file, safe_git_env, safe_git_read_cmd
 
+MAX_NON_GIT_FILES = 25_000
+
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -38,6 +40,35 @@ DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
         ".pytest_cache",
         ".ruff_cache",
         ".gates",
+        # Browser-profile, Electron, IDE, and package-manager app-data caches
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "GrShaderCache",
+        "ShaderCache",
+        "DawnCache",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+        "IndexedDB",
+        "Local Storage",
+        "Session Storage",
+        "Service Worker",
+        "blob_storage",
+        "WebStorage",
+        "Crashpad",
+        "CachedData",
+        "CachedExtensions",
+        "CachedExtensionVSIXs",
+        "browser_profile",
+        "User Data",
+        "user-data",
+        ".npm",
+        ".pnpm-store",
+        ".yarn",
+        ".cargo",
+        ".rustup",
+        ".gradle",
+        ".m2",
     }
 )
 
@@ -75,13 +106,31 @@ class LanguageAdapter(abc.ABC):
         return None
 
 
+def _is_app_cache_or_browser_dir(full_path: pathlib.Path) -> bool:
+    """Return True if `full_path` contains Chromium/Electron browser-profile or IDE cache markers."""
+    try:
+        if (full_path / "Local State").is_file() and (full_path / "Default").is_dir():
+            return True
+        if (full_path / "Preferences").is_file() and any(
+            (full_path / marker).is_dir()
+            for marker in ("Cache", "Code Cache", "GPUCache", "IndexedDB", "Service Worker")
+        ):
+            return True
+    except OSError:
+        return False
+    return False
+
+
 def _is_ignored_dir_name(name: str, ignore_dirs: set[str], full_path: pathlib.Path | None = None) -> bool:
-    if name in ignore_dirs:
+    if name in ignore_dirs or name in DEFAULT_IGNORE_DIRS:
         return True
     if name.startswith((".venv", "venv")) or name == "site-packages":
         return True
-    if full_path is not None and (full_path / "pyvenv.cfg").is_file():
-        return True
+    if full_path is not None:
+        if (full_path / "pyvenv.cfg").is_file():
+            return True
+        if _is_app_cache_or_browser_dir(full_path):
+            return True
     return False
 
 
@@ -115,8 +164,10 @@ def _git_visible_files(root: pathlib.Path) -> list[pathlib.Path] | None:
 def iter_repo_files(
     root: pathlib.Path,
     ignore_dirs: set[str],
+    *,
+    max_non_git_files: int = MAX_NON_GIT_FILES,
 ) -> list[pathlib.Path]:
-    """Enumerate non-gitignored files in `root`, pruning ignored dirs, virtualenvs, and symlinks."""
+    """Enumerate non-gitignored files in `root`, pruning ignored dirs, virtualenvs, browser caches, and symlinks."""
     git_files = _git_visible_files(root)
     if git_files is not None:
         matched: list[pathlib.Path] = []
@@ -139,6 +190,9 @@ def iter_repo_files(
             entry = cur / fname
             if is_confined_regular_file(root, entry, allow_symlinks=False):
                 matched.append(entry)
+                if len(matched) >= max_non_git_files:
+                    dirnames.clear()
+                    return matched
     return matched
 
 

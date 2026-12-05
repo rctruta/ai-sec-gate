@@ -204,7 +204,7 @@ def _adapters_for_rule_filters(rule_filters: list[str]) -> set[str] | None:
             needed.add("rust")
         elif rf.startswith("GO-") or rf == "GO":
             needed.add("go")
-        elif rf.startswith(("SEC-", "MCP-")) or rf in ("SEC", "MCP", "AGENT"):
+        elif rf.startswith(("SEC-", "MCP-", "CI-")) or rf in ("SEC", "MCP", "AGENT", "CI"):
             needed.add("agent-surface")
         else:
             return None
