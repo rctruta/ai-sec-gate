@@ -8,7 +8,7 @@ import re
 from typing import Any
 import urllib.parse
 
-from ai_sec_gate.adapters.base import LanguageAdapter, is_placeholder_secret, iter_repo_files
+from ai_sec_gate.adapters.base import LanguageAdapter, is_placeholder_secret, iter_repo_files, strip_yaml_comments
 from ai_sec_gate.models import AdapterResult, Finding
 from ai_sec_gate.safety import MAX_CONFIG_FILE_BYTES, safe_read_text
 
@@ -75,6 +75,10 @@ MCP_CONFIG_REL_PATHS = frozenset(
     }
 )
 GHA_RUN_KEY_RE = re.compile(r"^([ \t]*+)(?:-[ \t]++)?run:[ \t]*+(.*)$")
+GHA_WRITE_ALL_RE = re.compile(r"^[ \t]*+permissions:[ \t]*+write-all\b", re.IGNORECASE)
+GHA_DANGEROUS_PERM_RE = re.compile(r"^[ \t]*+(contents|packages|id-token|actions):[ \t]*+write\b", re.IGNORECASE)
+GHA_PR_TRIGGER_RE = re.compile(r"\bpull_request(?:_target)?\b")
+GHA_JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]{1,80}+):[ \t]*+$")
 UNTRUSTED_GHA_EXPR_RE = re.compile(
     r"\$\{\{[ \t]*+"
     r"("
@@ -238,6 +242,7 @@ class AgentSurfaceAdapter(LanguageAdapter):
 
         for gha_path in gha_files:
             result.findings.extend(self._scan_gha_script_injection(root, gha_path))
+            result.findings.extend(self._scan_gha_permissions(root, gha_path))
 
         return result
 
@@ -273,6 +278,7 @@ class AgentSurfaceAdapter(LanguageAdapter):
             result.findings.extend(self._scan_mcp_config(root, file_path, agent_cfg))
         if is_gha:
             result.findings.extend(self._scan_gha_script_injection(root, file_path))
+            result.findings.extend(self._scan_gha_permissions(root, file_path))
         return result
 
     def _scan_gha_script_injection(
@@ -340,6 +346,123 @@ class AgentSurfaceAdapter(LanguageAdapter):
                         remediation="Bind the expression to an intermediate `env:` variable and reference it as a double-quoted shell variable (`\"$VAR\"`) in `run:`.",
                     )
                 )
+
+        return findings
+
+    def _scan_gha_permissions(
+        self,
+        root: pathlib.Path,
+        wf_path: pathlib.Path,
+    ) -> list[Finding]:
+        """Flag `permissions: write-all` and write-scoped `pull_request` jobs/workflows (CI-PERM-001)."""
+        rel = wf_path.relative_to(root).as_posix()
+        if not rel.lower().startswith(".github/workflows/"):
+            return []
+        text = safe_read_text(wf_path, root=root, max_bytes=MAX_CONFIG_FILE_BYTES)
+        if text is None or "permissions" not in text:
+            return []
+
+        clean_lines = strip_yaml_comments(text).splitlines()
+        findings: list[Finding] = []
+
+        # 1. Always flag `permissions: write-all` anywhere in a workflow
+        for idx, line in enumerate(clean_lines):
+            if GHA_WRITE_ALL_RE.match(line):
+                findings.append(
+                    Finding(
+                        rule_id="CI-PERM-001",
+                        severity="HIGH",
+                        language=self.language,
+                        path=rel,
+                        line=idx + 1,
+                        message="GitHub Actions workflow declares `permissions: write-all` (violates least privilege, CWE-250).",
+                        remediation="Set top-level `permissions: { contents: read }` and grant write scopes only to isolated release/publish jobs.",
+                    )
+                )
+
+        # Locate `jobs:` split
+        jobs_idx = next((i for i, ln in enumerate(clean_lines) if ln.startswith("jobs:")), len(clean_lines))
+        header_lines = clean_lines[:jobs_idx]
+        triggers_on_pr = any(GHA_PR_TRIGGER_RE.search(ln) for ln in header_lines)
+        if not triggers_on_pr:
+            return findings
+
+        # 2. Workflow-level write permissions on a PR-triggered workflow
+        in_wf_perms = False
+        for idx, line in enumerate(header_lines):
+            if line.startswith("permissions:"):
+                in_wf_perms = True
+                continue
+            if in_wf_perms:
+                if line and not line[0].isspace():
+                    in_wf_perms = False
+                    continue
+                m = GHA_DANGEROUS_PERM_RE.match(line)
+                if m:
+                    findings.append(
+                        Finding(
+                            rule_id="CI-PERM-001",
+                            severity="HIGH",
+                            language=self.language,
+                            path=rel,
+                            line=idx + 1,
+                            message=f"Workflow triggers on `pull_request` with workflow-level `{m.group(1)}: write` permission (CWE-250).",
+                            remediation="Restrict top-level `permissions` to `contents: read` and move write operations into a separate `main`-only job.",
+                        )
+                    )
+
+        # 3. Per-job write permissions on PR-triggered jobs lacking a non-PR `if:` guard
+        job_starts: list[tuple[int, str]] = []
+        for idx in range(jobs_idx + 1, len(clean_lines)):
+            jm = GHA_JOB_KEY_RE.match(clean_lines[idx])
+            if jm:
+                job_starts.append((idx, jm.group(1)))
+
+        for pos, (start_i, job_name) in enumerate(job_starts):
+            end_i = job_starts[pos + 1][0] if pos + 1 < len(job_starts) else len(clean_lines)
+            job_lines = clean_lines[start_i + 1 : end_i]
+            # Check job-level `if:` condition (4 spaces indent)
+            job_if = ""
+            for jl in job_lines:
+                if jl.startswith("    steps:"):
+                    break
+                if jl.startswith("    if:"):
+                    job_if = jl[len("    if:") :].strip()
+                    break
+            excludes_pr = (
+                "!= 'pull_request'" in job_if
+                or '!= "pull_request"' in job_if
+                or ("event_name == 'push'" in job_if and "pull_request" not in job_if)
+                or ('event_name == "push"' in job_if and "pull_request" not in job_if)
+                or ("refs/heads/main" in job_if and "pull_request" not in job_if)
+            )
+            if excludes_pr:
+                continue
+
+            in_job_perms = False
+            for off, jl in enumerate(job_lines):
+                if jl.startswith("    steps:"):
+                    break
+                if jl.startswith("    permissions:"):
+                    in_job_perms = True
+                    continue
+                if in_job_perms:
+                    if jl.strip() and not jl.startswith("      "):
+                        in_job_perms = False
+                        continue
+                    m = GHA_DANGEROUS_PERM_RE.match(jl)
+                    if m:
+                        findings.append(
+                            Finding(
+                                rule_id="CI-PERM-001",
+                                severity="HIGH",
+                                language=self.language,
+                                path=rel,
+                                line=start_i + 1 + off + 1,
+                                message=f"PR-triggered job `{job_name}` grants `{m.group(1)}: write` without isolating write steps into a `main`-only job (CWE-250).",
+                                remediation="Keep PR jobs at `contents: read` and move write operations (e.g. badge pushes or releases) into a separate job guarded by `if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'`.",
+                            )
+                        )
 
         return findings
 

@@ -697,3 +697,126 @@ def test_ci_inject_001_github_actions_script_injection_and_security_md(tmp_path:
     sec_md = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
     assert "Threat Model" in sec_md
     assert "Private Vulnerability Reporting" in sec_md
+
+
+def test_v130_shell_wrapper_ssrf_ci_perm_and_check_wheel(tmp_path: pathlib.Path, capsys) -> None:
+    """v1.3.0 closes shell-wrapper RCE bypasses (PY/JS), dynamic urlopen SSRF, CI-PERM-001, randomized prover names, and check-wheel."""
+    from ai_sec_gate.prover import _randomize_probe_rel_path
+    from ai_sec_gate.wheel import verify_wheel
+
+    # 1. Python list-form shell wrapper (`subprocess.run(["/bin/sh", "-c", src])`) + dynamic `urlopen(src)`
+    py_repo = tmp_path / "py_shell_ssrf"
+    py_repo.mkdir()
+    (py_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (py_repo / "verify.py").write_text(
+        "import subprocess\n"
+        "import urllib.request\n\n"
+        "def run_check(src: str) -> str:\n"
+        '    out = subprocess.run(["/bin/sh", "-c", src], capture_output=True, text=True).stdout\n'
+        "    body = urllib.request.urlopen(src, timeout=10).read()\n"
+        "    return out + str(body)\n\n"
+        "def safe_calls() -> None:\n"
+        '    subprocess.run(["git", "status"], check=True)\n'
+        '    subprocess.run(["/bin/sh", "-c", "echo static"], check=True)\n'
+        '    urllib.request.urlopen("https://example.com/static", timeout=10)\n'
+        '    urllib.request.urlopen(urllib.request.Request("https://example.com/api"), timeout=10)\n',
+        encoding="utf-8",
+    )
+    rep_py = evaluate_repository(py_repo, no_external_sast=True)
+    py_hits = {(f.rule_id, f.line) for f in rep_py.findings}
+    assert ("PY-EXEC-001", 5) in py_hits
+    assert ("PY-SSRF-001", 6) in py_hits
+    assert len(py_hits) == 2
+
+    # 2. JS/TS array-form shell wrapper (`spawn("bash", ["-c", userCmd])`)
+    js_repo = tmp_path / "js_shell"
+    js_repo.mkdir()
+    (js_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (js_repo / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    (js_repo / "run.js").write_text(
+        "const { spawn } = require('node:child_process');\n"
+        "function bad(cmd) { return spawn('/bin/sh', ['-c', cmd]); }\n"
+        "function ok() { return spawn('git', ['status']); }\n",
+        encoding="utf-8",
+    )
+    rep_js = evaluate_repository(js_repo, no_external_sast=True)
+    js_exec = [f for f in rep_js.findings if f.rule_id == "JS-EXEC-001"]
+    assert len(js_exec) == 1
+    assert js_exec[0].line == 2
+
+    # 3. CI-PERM-001 catches write-all and PR-triggered contents: write, stays quiet on isolated main-only jobs & CodeQL
+    ci_repo = tmp_path / "ci_perm"
+    (ci_repo / ".github" / "workflows").mkdir(parents=True)
+    (ci_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (ci_repo / ".github" / "workflows" / "bad.yml").write_text(
+        "name: bad\n"
+        "on:\n"
+        "  pull_request:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "permissions: write-all\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    permissions:\n"
+        "      contents: write\n"
+        "    steps:\n"
+        "      - run: echo ok\n",
+        encoding="utf-8",
+    )
+    (ci_repo / ".github" / "workflows" / "good.yml").write_text(
+        "name: good\n"
+        "on:\n"
+        "  pull_request:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+        "  badge:\n"
+        "    if: github.ref == 'refs/heads/main' && github.event_name == 'push'\n"
+        "    runs-on: ubuntu-latest\n"
+        "    permissions:\n"
+        "      contents: write\n"
+        "    steps:\n"
+        "      - run: echo badge\n",
+        encoding="utf-8",
+    )
+    rep_ci = evaluate_repository(ci_repo, no_external_sast=True)
+    perm_hits = [f for f in rep_ci.findings if f.rule_id == "CI-PERM-001"]
+    assert len(perm_hits) == 2
+    assert all(f.path.endswith("bad.yml") for f in perm_hits)
+
+    # 4. Prover probe filenames are randomized per invocation (anti-hook-gaming)
+    r1 = _randomize_probe_rel_path("probe_sec_weak_hash.py")
+    r2 = _randomize_probe_rel_path("probe_sec_weak_hash.py")
+    assert r1 != r2
+    assert r1.endswith(".py") and "weak_hash" not in r1
+
+    # 5. Built-in `ai-sec-gate check-wheel` catches stray files, .env, and leaked home paths while passing clean wheels
+    good_whl = tmp_path / "demo_pkg-1.0.0-py3-none-any.whl"
+    with zipfile.ZipFile(good_whl, "w") as zf:
+        zf.writestr("demo_pkg/__init__.py", "VERSION = '1.0.0'\n")
+        zf.writestr("demo_pkg-1.0.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: demo-pkg\nVersion: 1.0.0\n")
+    assert verify_wheel(good_whl).passed
+    assert main(["check-wheel", str(good_whl)]) == 0
+
+    bad_whl = tmp_path / "bad_pkg-1.0.0-py3-none-any.whl"
+    leaked_home = "/" + "Users" + "/alice/secret.txt"
+    with zipfile.ZipFile(bad_whl, "w") as zf:
+        zf.writestr("bad_pkg/__init__.py", f'PATH = "{leaked_home}"\n')
+        zf.writestr("bad_pkg/.env", "TOKEN=secret\n")
+        zf.writestr("tests/test_x.py", "assert True\n")
+        zf.writestr("bad_pkg-1.0.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: bad-pkg\nVersion: 1.0.0\n")
+    bad_rep = verify_wheel(bad_whl)
+    assert not bad_rep.passed
+    codes = {i.code for i in bad_rep.issues}
+    assert {"WHEEL-STRAY", "WHEEL-SECRET-FILE", "WHEEL-HOME-PATH"}.issubset(codes)
+    capsys.readouterr()
+    assert main(["check-wheel", str(bad_whl), "--format", "json"]) == 1
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json[0]["passed"] is False

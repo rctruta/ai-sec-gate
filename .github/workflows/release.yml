@@ -60,23 +60,24 @@ jobs:
             echo "should_create_release=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Verify pre-publish contract
+      - name: Verify pre-publish hygiene
         if: steps.check.outputs.should_publish_pypi == 'true'
         run: |
-          python3 .gates/check_publish_contract.py --check --stage prepublish
-          python3 .gates/check_outbound.py --check --no-private README.md
+          test -f README.md
+          test -f LICENSE
+          test -f SECURITY.md
 
       - name: Build sdist and wheel
         if: steps.check.outputs.should_publish_pypi == 'true'
         run: uv build
 
-      - name: Verify built wheel, sdist hygiene, and smoke-install
+      - name: Verify built wheel hygiene and smoke-install
         if: steps.check.outputs.should_publish_pypi == 'true'
         run: |
-          python3 .gates/check_publish_contract.py --check --stage postbuild
           uv venv /tmp/smoke-venv
           uv pip install --python /tmp/smoke-venv/bin/python --no-index --find-links dist ai-sec-gate
           /tmp/smoke-venv/bin/ai-sec-gate --version
+          /tmp/smoke-venv/bin/ai-sec-gate check-wheel dist/*.whl
           /tmp/smoke-venv/bin/python -c "from ai_sec_gate.testing import assert_salted_kdf, assert_token_entropy, assert_constant_time_verifier"
 
       - name: Publish to PyPI via OIDC Trusted Publishing

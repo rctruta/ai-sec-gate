@@ -1,0 +1,11 @@
+# Protect security-critical workflows, policies, and core trust-boundary modules.
+/.github/workflows/ @rctruta
+/action.yml @rctruta
+/.githooks/ @rctruta
+/.pre-commit-config.yaml @rctruta
+/SECURITY.md @rctruta
+/src/ai_sec_gate/safety.py @rctruta
+/src/ai_sec_gate/remote.py @rctruta
+/src/ai_sec_gate/config.py @rctruta
+/src/ai_sec_gate/prover.py @rctruta
+/src/ai_sec_gate/wheel.py @rctruta
