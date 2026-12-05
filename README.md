@@ -4,7 +4,8 @@
 [![Security Posture](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/sec-posture.json&cacheSeconds=300)](https://github.com/rctruta/ai-sec-gate/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/pypi.json&cacheSeconds=300)](https://pypi.org/project/ai-sec-gate/)
 [![GitHub Marketplace](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/marketplace.json&cacheSeconds=300)](https://github.com/marketplace/actions/ai-sec-gate)
-[![Release](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/release.json&cacheSeconds=300)](https://github.com/rctruta/ai-sec-gate/releases)
+[![Release](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/release.json&cacheSeconds=300)](https://github.com/rctruta/ai-sec-gate/releases/latest)
+[![Pinned SHA](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/sha.json&cacheSeconds=300)](https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/latest.json)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://github.com/rctruta/ai-sec-gate/blob/main/LICENSE)
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 
@@ -27,9 +28,9 @@ uvx ai-sec-gate check github:owner/repo@main
 uvx ai-sec-gate check pypi:some-package
 uvx ai-sec-gate check pypi:some-package==1.2.3
 
-# Scan a single file or verify a specific rule / posture check in milliseconds (ideal for OSS fixes)
+# Scan a single file or verify a specific rule / posture check in milliseconds (ideal for targeted fixes)
 uvx ai-sec-gate check path/to/file.rs --rule RS-UNSAFE-001
-uvx ai-sec-gate check datafusion/physical-expr-common --rule RS-UNSAFE-001
+uvx ai-sec-gate check crates/my-crate --rule RS-UNSAFE-001
 uvx ai-sec-gate check . --posture POSTURE-CI-SHA,POSTURE-DEP-AUDIT
 
 # Generate an owner-ready Markdown audit report (code snippets, crate/file hotspots, & copy-paste fixes)
@@ -45,21 +46,13 @@ uvx ai-sec-gate check-wheel dist/*.whl
 
 > Remote targets (`https://...`, `github:...`, `pypi:...`) are scanned statically in an isolated temporary directory with git hooks and symlinks disabled; `--prove` is refused on remote targets so untrusted repository hooks are never executed.
 
-## Caught in the Wild
-
-Real issues surfaced by `ai-sec-gate` during public open-source audits (only responsibly disclosed PRs and public fixes are listed):
-
-| Repository | Rule / CWE | Surface | Issue & Impact | Upstream PR |
-| --- | --- | --- | --- | --- |
-| [**apache/datafusion**](https://github.com/apache/datafusion) | `PY-DOS-001` (`CWE-1333`) | `docs/` (tooling · `LOW`) | Overlapping `\s*(.*?)` under `re.DOTALL` in `docs/rustdoc_trim.py` caused $O(N^2)$ backtracking on unclosed code fences (`1,733 ms → 0.16 ms` on 15 KB input) and falsely matched info strings like ```` ```rustfmt ```` | [#28008](https://github.com/apache/datafusion/pull/28008) |
-
-> **Trust-boundary aware severity:** The same $O(N^2)$ regex is `LOW` in a Sphinx `docs/` helper (not exposed to untrusted input) yet `HIGH` in a FastAPI/RAG ingestion pipeline where one 500 KB untrusted Markdown payload stalls a worker for ~27 minutes. `ai-sec-gate` automatically contextualizes `docs/` / `dev/` / `scripts/` DoS & SSRF findings to `LOW` while keeping runtime APIs and supply-chain/secret/RCE risks at full severity.
+> **Trust-boundary aware severity:** An $O(N^2)$ regex or unguarded outbound request is `LOW` in an offline `docs/` or `benchmarks/` helper (not exposed to untrusted input), yet `HIGH` in a production API or RAG ingestion pipeline. `ai-sec-gate` automatically contextualizes `docs/` / `dev/` / `scripts/` / `benchmarks/` DoS, SSRF, and subprocess `os.environ` findings (`PY-ENV-001`) to `LOW` while keeping runtime APIs and supply-chain, secret, and RCE risks at full severity.
 
 ## The 4-Level Maturity Scale
 
 | Level | Label | Meaning |
 | --- | --- | --- |
-| **1** | `LEVEL_1_BROKEN` | Invisible Unicode / Trojan Source backdoor, hardcoded MCP secret, broken crypto/JWT bypass, unpinned `trust_remote_code=True` / `torch.load` pickle RCE, unsafe `eval`/`Math.random()` token/TLS bypass, or leaked `.env`. |
+| **1** | `LEVEL_1_BROKEN` | Invisible Unicode / Trojan Source backdoor, hardcoded MCP secret, broken crypto/JWT bypass, unpinned `trust_remote_code=True` / `torch.load` pickle RCE, unsafe `eval`/`exec`/dynamic `importlib`/`ctypes`/Jinja2 SSTI/`Math.random()` token/TLS bypass, build or VCS data-to-code RCE (`.git/config`, `.yarnrc`, `Makefile`, `setup.py`, `build.rs`), GitHub Actions `${{ ... }}` script injection, or leaked `.env`. |
 | **2** | `LEVEL_2_NAIVE` | Fast-hash password trap (`sha256(password)`), ReDoS regex (`CWE-1333`), credentialed wildcard CORS, `os.path.join` traversal, unpinned MCP runner, timing-unsafe `==`, undocumented Rust `unsafe`, or missing SAST / secret scanning / SHA-pinned CI. |
 | **3** | `LEVEL_3_HARDENED` | Clean semantic + SAST scan, salted slow KDFs (`scrypt`/`bcrypt`/`argon2`), secret scanning (`gitleaks`), and 40-char SHA-pinned GitHub Actions. |
 | **4** | `LEVEL_4_VERIFIED` | All Level 3 controls **plus** CI dependency vulnerability auditing (`pip-audit` / `npm|pnpm|yarn audit` / `cargo audit`) and active red-team hook verification (`--prove`). |
@@ -70,12 +63,12 @@ Real issues surfaced by `ai-sec-gate` during public open-source audits (only res
 
 ### 1. Commit-time gate via `.pre-commit-config.yaml`
 
-Pin `ai-sec-gate` to an immutable 40-char commit SHA (or release tag) alongside `ruff` and `gitleaks`:
+Pin `ai-sec-gate` to the immutable 40-char commit SHA of the [latest release](https://github.com/rctruta/ai-sec-gate/releases/latest) (see the live **Release** / **Pinned SHA** badges above, or resolve dynamically via `git ls-remote`) alongside `ruff` and `gitleaks`:
 
 ```yaml
 repos:
   - repo: https://github.com/rctruta/ai-sec-gate
-    rev: v1.1.0  # or 40-char commit SHA
+    rev: <40-char-release-sha>  # see Release / Pinned SHA badges above
     hooks:
       - id: ai-sec-gate
         # Use args: [--min-level=2] for local-only repos without .github/workflows/ yet
@@ -88,29 +81,35 @@ Drop `ai-sec-gate` into any GitHub Actions workflow in one step, optionally uplo
 
 ```yaml
 - name: Run ai-sec-gate
-  uses: rctruta/ai-sec-gate@6c60c2005814369b1e90bd511b94e931529ea16f # v1.0.0 (or pin latest v1.1.0 SHA below)
+  uses: rctruta/ai-sec-gate@<40-char-release-sha>  # see Release / Pinned SHA badges above
   with:
     min-level: "3"            # set to "4" with prove: "true" and with-deps-audit: "true"
     sarif-file: ai-sec-gate.sarif
 
 - name: Upload SARIF to GitHub Code Scanning
   if: always()
-  uses: github/codeql-action/upload-sarif@281020e373a1378352a9be2b78a47521d23c1071 # v3
+  uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
   with:
     sarif_file: ai-sec-gate.sarif
 ```
 
-> Resolve the latest release SHA anytime via `git ls-remote https://github.com/rctruta/ai-sec-gate refs/tags/v1.1.0`.
+> Resolve the latest release tag and 40-char commit SHA anytime (zero hardcoded drift):
+> ```bash
+> git ls-remote --tags --sort=-v:refname https://github.com/rctruta/ai-sec-gate 'refs/tags/v*' | head -n 1
+> # Or machine-readable JSON updated automatically on every release:
+> curl -fsSL https://raw.githubusercontent.com/rctruta/ai-sec-gate/badges/latest.json
+> ```
 
 ### 3. CI Level-4 verification & live Shields badge via `uvx`
 
 ```bash
-# Run directly from PyPI and emit Shields.io badge JSON + SARIF v2.1.0
+# Run latest release directly from PyPI and emit Shields.io badge JSON + SARIF v2.1.0
 uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
   --badge /tmp/sec-posture.json --sarif /tmp/ai-sec-gate.sarif
 
-# Or pin to an immutable git tag / 40-char commit SHA
-uvx --from git+https://github.com/rctruta/ai-sec-gate@v1.1.0 ai-sec-gate check . --prove --with-deps-audit --min-level 4
+# Or pin explicitly to an immutable 40-char release SHA
+uvx --from git+https://github.com/rctruta/ai-sec-gate@<40-char-release-sha> \
+  ai-sec-gate check . --prove --with-deps-audit --min-level 4
 ```
 
 ### 4. Developing `ai-sec-gate` from Source
@@ -214,10 +213,17 @@ uvx ai-sec-gate check . --write-baseline .ai-sec-gate-baseline.json
 uvx ai-sec-gate check . --baseline .ai-sec-gate-baseline.json
 ```
 
-Inline suppressions require explicit rule IDs (never blind wildcards) on the flagged line or a dedicated comment line directly above it:
+Inline suppressions require explicit rule IDs (never blind wildcards) on the flagged line or a dedicated comment line directly above it. All 30 Level 1 rules (secrets, Trojan Source Unicode, RCE/injection, broken crypto, JWT/TLS bypass) are **non-suppressible inline**:
 
 ```python
 PATTERN = re.compile(r"...")  # ai-sec-gate: ignore[PY-DOS-001] input length bounded to 128 chars
+```
+
+For deep audits (e.g., reviewing untrusted PRs or third-party repositories for hidden suppressions or ignored-directory payloads):
+
+```bash
+# Flag inline/baseline suppressions and audit normally ignored directories (build/, vendor/, etc.)
+uvx ai-sec-gate check . --strict-suppressions --include-ignored
 ```
 
 Repository-level defaults can live in `.ai-sec-gate.toml` (or `[tool.ai_sec_gate]` in `pyproject.toml`):

@@ -21,6 +21,7 @@ from ai_sec_gate import (
 from ai_sec_gate.cli import main
 from ai_sec_gate.models import MaturityLevel
 from ai_sec_gate.runner import evaluate_repository
+from ai_sec_gate.safety import safe_git_env
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -299,7 +300,17 @@ def test_behavioral_kdf_token_and_constant_time_helpers() -> None:
 
 
 def test_prover_rejects_exit3_missing_runner_and_cli_prove_enforces_probes(tmp_path: pathlib.Path) -> None:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    env = safe_git_env()
+    local_addr = "ci" + chr(64) + "localhost"
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "ci",
+            "GIT_COMMITTER_NAME": "ci",
+            "GIT_AUTHOR_EMAIL": local_addr,
+            "GIT_COMMITTER_EMAIL": local_addr,
+        }
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=env)
     (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
     hooks = tmp_path / ".githooks"
@@ -312,16 +323,6 @@ def test_prover_rejects_exit3_missing_runner_and_cli_prove_enforces_probes(tmp_p
     )
     pre_commit.chmod(pre_commit.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    env = dict(os.environ)
-    local_addr = "ci" + chr(64) + "localhost"
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": "ci",
-            "GIT_COMMITTER_NAME": "ci",
-            "GIT_AUTHOR_EMAIL": local_addr,
-            "GIT_COMMITTER_EMAIL": local_addr,
-        }
-    )
     subprocess.run(["git", "-C", str(tmp_path), "add", ".gitignore", "pyproject.toml", ".githooks/pre-commit"], check=True, env=env)
     subprocess.run(["git", "-C", str(tmp_path), "commit", "-q", "-m", "chore: seed"], check=True, env=env)
 
@@ -519,7 +520,7 @@ def test_catches_env_secret_fallbacks_and_positional_credentials(tmp_path: pathl
 
 
 def test_v042_gitignore_venv_pruning_match_anchoring_const_path_and_test_ruff(tmp_path: pathlib.Path) -> None:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=safe_git_env())
     (tmp_path / ".gitignore").write_text(".env\n.claude/worktrees/\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
 
@@ -993,7 +994,7 @@ unsafe impl Send for BadWrapper {}
     #    - Tracked .env in git -> FAIL (L1), hard-caps at LEVEL_1_BROKEN.
     env_unignored = tmp_path / "env_unignored"
     env_unignored.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=env_unignored, check=True)
+    subprocess.run(["git", "init", "-q"], cwd=env_unignored, check=True, env=safe_git_env())
     (env_unignored / "Cargo.toml").write_text('[package]\nname = "c"\nversion = "0.1.0"\n', encoding="utf-8")
     (env_unignored / ".gitignore").write_text("target/\n", encoding="utf-8")
     (env_unignored / "src").mkdir()
@@ -1015,7 +1016,7 @@ unsafe impl Send for BadWrapper {}
 
     # Now track a .env file in git -> hard-caps at LEVEL_1_BROKEN
     (env_unignored / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    subprocess.run(["git", "add", ".env"], cwd=env_unignored, check=True)
+    subprocess.run(["git", "add", ".env"], cwd=env_unignored, check=True, env=safe_git_env())
     rep_tracked = evaluate_repository(env_unignored, no_external_sast=True)
     env_check_tracked = next(c for c in rep_tracked.posture if c.check_id == "POSTURE-ENV")
     assert not env_check_tracked.passed
@@ -1041,7 +1042,7 @@ def test_cli_ux_subdirectory_hint_non_dir_error_and_level2_tips(tmp_path: pathli
     # 2. Running inside a subdirectory of a git repo prints an ancestor git-root note.
     repo = tmp_path / "myrepo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=safe_git_env())
     sub = repo / "experiments"
     sub.mkdir()
     (sub / "app.py").write_text("x = 1\n", encoding="utf-8")
@@ -1156,7 +1157,7 @@ def test_redos_non_ascii_delimiters_are_non_nullable() -> None:
 
 
 def test_prover_rejects_broken_hook_via_clean_commit_control(tmp_path: pathlib.Path) -> None:
-    env = dict(os.environ)
+    env = safe_git_env()
     local_addr = "ci" + chr(64) + "localhost"
     env.update(
         {
@@ -1170,7 +1171,7 @@ def test_prover_rejects_broken_hook_via_clean_commit_control(tmp_path: pathlib.P
     # 1. Broken hook that rejects EVERY commit unconditionally must fail clean-control (never false Level 4)
     broken = tmp_path / "broken_hook"
     broken.mkdir()
-    subprocess.run(["git", "init", "-q", str(broken)], check=True)
+    subprocess.run(["git", "init", "-q", str(broken)], check=True, env=env)
     (broken / ".gitignore").write_text(".env\n", encoding="utf-8")
     (broken / "pyproject.toml").write_text('[project]\nname = "b"\nversion = "0.1.0"\n', encoding="utf-8")
     hooks = broken / ".githooks"
@@ -1191,7 +1192,7 @@ def test_prover_rejects_broken_hook_via_clean_commit_control(tmp_path: pathlib.P
     # 2. Selective hook that inspects staged CONTENT (not hardcoded filenames!) passes control + probes
     selective = tmp_path / "selective_hook"
     selective.mkdir()
-    subprocess.run(["git", "init", "-q", str(selective)], check=True)
+    subprocess.run(["git", "init", "-q", str(selective)], check=True, env=env)
     (selective / ".gitignore").write_text(".env\n", encoding="utf-8")
     (selective / "pyproject.toml").write_text('[project]\nname = "s"\nversion = "0.1.0"\n', encoding="utf-8")
     shooks = selective / ".githooks"

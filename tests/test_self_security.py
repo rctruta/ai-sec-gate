@@ -5,7 +5,6 @@ from contextlib import contextmanager
 import hashlib
 import io
 import json
-import os
 import pathlib
 import socket
 import subprocess
@@ -33,6 +32,7 @@ from ai_sec_gate.remote import (
 )
 from ai_sec_gate.reporter import format_markdown_report
 from ai_sec_gate.runner import evaluate_repository
+from ai_sec_gate.safety import safe_git_env
 from ai_sec_gate.safety import strip_ansi_and_controls
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -355,8 +355,8 @@ def test_prover_blocks_symlink_overwrite_path_traversal_and_fsmonitor(tmp_path: 
     # 2. Repo committing a symlink named `probe_sec_clean_control.py -> victim` MUST NOT overwrite victim under --prove
     repo = tmp_path / "symlink_repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    env = dict(os.environ)
+    env = safe_git_env()
+    assert "GIT_DIR" not in safe_git_env({"GIT_DIR": str(tmp_path / "leaked"), "PATH": "/usr/bin"})
     addr = "ci" + chr(64) + "localhost"
     env.update(
         {
@@ -366,6 +366,7 @@ def test_prover_blocks_symlink_overwrite_path_traversal_and_fsmonitor(tmp_path: 
             "GIT_COMMITTER_EMAIL": addr,
         }
     )
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
     (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
     (repo / "probe_sec_clean_control.py").symlink_to(victim)
     subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "probe_sec_clean_control.py"], check=True, env=env)
@@ -376,6 +377,7 @@ def test_prover_blocks_symlink_overwrite_path_traversal_and_fsmonitor(tmp_path: 
     subprocess.run(
         ["git", "-C", str(repo), "config", "core.fsmonitor", f"touch {fsmonitor_marker}"],
         check=True,
+        env=env,
     )
     evaluate_repository(repo, no_external_sast=True)
     assert not fsmonitor_marker.exists(), "git core.fsmonitor was executed during read-only scan!"
