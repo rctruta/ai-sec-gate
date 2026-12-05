@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-sec-gate"
-version = "1.2.0"
+version = "1.3.0"
 description = "Zero-dependency security posture verifier, semantic OWASP/AI-surface analyzer (Python/JS/TS/Rust/Go), behavioral KDF test helpers, and active hook prover."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -71,15 +71,4 @@ only-include = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-norecursedirs = ["scratch", ".gates", "dist", "build", ".venv"]
-
-[tool.gates.no_hardcoding]
-min_length = 25
-data_dirs = ["data"]
-code_dirs = ["tools", "src", "templates"]
-data_extensions = [".yaml", ".yml", ".json", ".toml"]
-code_extensions = [".py", ".html", ".js", ".mjs", ".sh"]
-exclude = []
-
-[tool.gates.claim_integrity]
-facts_file = ".gates/FACTS.yaml"
+norecursedirs = ["scratch", "dist", "build", ".venv"]

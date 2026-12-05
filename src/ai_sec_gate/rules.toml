@@ -197,7 +197,6 @@ ignore_dirs = [
     "__pycache__",
     ".pytest_cache",
     ".ruff_cache",
-    ".gates",
     "Cache",
     "Code Cache",
     "GPUCache",
@@ -287,6 +286,13 @@ cwe = "CWE-78"
 owasp = "OWASP A03:2021 Injection"
 why = "Interpolating untrusted GitHub Actions contexts (`github.event.issue.title`, `pull_request.head.ref`, `inputs.*`) directly inside `run:` shell blocks lets attackers break out of shell quoting and execute arbitrary commands on the CI runner."
 action = "Bind untrusted expressions to an intermediate `env:` variable (e.g. `INPUT_VAL: ${{ inputs.val }}`) and reference it safely as a quoted shell variable (`\"$INPUT_VAL\"`) inside `run:`."
+
+[rule_docs.CI-PERM-001]
+title = "Overprivileged GitHub Actions Token Permissions (`write-all` / PR Write Scope)"
+cwe = "CWE-250"
+owasp = "OWASP A05:2021 Security Misconfiguration"
+why = "Granting `write-all` or `contents: write` / `packages: write` / `id-token: write` to a `pull_request` job violates least privilege and expands blast radius if PR test code or dependencies are compromised."
+action = "Set top-level `permissions: { contents: read }` for PR jobs and move write operations (badge updates, releases) into a separate `main`-only job guarded by `if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'`."
 
 [rule_docs.PY-CRYPTO-001]
 title = "Broken Cryptographic Hash (MD4 / MD5 / SHA-1)"

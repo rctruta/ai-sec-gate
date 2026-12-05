@@ -46,6 +46,9 @@ CHILD_PROCESS_IMPORT_RE = re.compile(r"\b(?:node:)?child_process\b")
 CHILD_PROCESS_EXEC_RE = re.compile(
     r"(?:(?<!\.)\bexec(?:Sync)?\s*+\(|\b(?:cp|child_process|childProcess)\s*+\.\s*+exec(?:Sync)?\s*+\()"
 )
+CHILD_PROCESS_SHELL_ARR_RE = re.compile(
+    r"\b(?:spawn|execFile)(?:Sync)?\s*+\(\s*+['\"`](?:/bin/|/usr/bin/)?(?:sh|bash|zsh|dash|cmd(?:\.exe)?|powershell(?:\.exe)?)['\"`]\s*+,\s*+\[\s*+['\"`](?:-c|/[cC]|-Command)['\"`]\s*+,\s*+([^\],]{1,200}+)"
+)
 XSS_DANGEROUS_HTML_RE = re.compile(r"\bdangerouslySetInnerHTML\b")
 XSS_INNER_HTML_RE = re.compile(r"\.\s*+innerHTML\s*+=(?!=)\s*+(?!['\"`]\s*+['\"`])")
 JS_PATH_JOIN_RE = re.compile(r"\bpath\s*+\.\s*+(?:join|resolve)\s*+\(([^()]{1,240}+)\)")
@@ -453,10 +456,20 @@ class JavaScriptAdapter(LanguageAdapter):
                         )
                         break
 
-            # 4. Dynamic execution / shell=true / implicit-shell child_process.exec (JS-EXEC-001)
+            # 4. Dynamic execution / shell=true / implicit-shell child_process.exec / spawn("sh", ["-c", dynamic]) (JS-EXEC-001)
             is_danger_exec = ("eval" in st_line or "Function" in st_line or "shell" in st_line) and EXEC_DANGER_RE.search(st_line)
             is_cp_exec = file_uses_child_process and "exec" in st_line and CHILD_PROCESS_EXEC_RE.search(st_line)
-            if is_danger_exec or is_cp_exec:
+            is_cp_shell_arr = False
+            if file_uses_child_process and ("spawn" in nc_line or "execFile" in nc_line):
+                sm = CHILD_PROCESS_SHELL_ARR_RE.search(nc_line)
+                if sm:
+                    arg_txt = sm.group(1).strip()
+                    if not (
+                        (arg_txt.startswith("'") and arg_txt.endswith("'"))
+                        or (arg_txt.startswith('"') and arg_txt.endswith('"'))
+                    ):
+                        is_cp_shell_arr = True
+            if is_danger_exec or is_cp_exec or is_cp_shell_arr:
                 findings.append(
                     Finding(
                         rule_id="JS-EXEC-001",

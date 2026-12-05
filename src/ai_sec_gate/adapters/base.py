@@ -39,7 +39,6 @@ DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
         "__pycache__",
         ".pytest_cache",
         ".ruff_cache",
-        ".gates",
         # Browser-profile, Electron, IDE, and package-manager app-data caches
         "Cache",
         "Code Cache",

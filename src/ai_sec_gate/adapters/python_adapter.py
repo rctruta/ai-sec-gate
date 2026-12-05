@@ -55,6 +55,10 @@ UNTRUSTED_URL_KEYWORDS = (
     "host",
 )
 SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+SHELL_EXECUTABLES = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh"}
+)
+SHELL_COMMAND_FLAGS = frozenset({"-c", "/c", "-command", "-lc"})
 HTTP_CLIENT_METHODS = frozenset({"get", "post", "put", "delete", "patch", "head", "options", "request"})
 HTTP_TLS_METHODS = HTTP_CLIENT_METHODS | frozenset({"Client", "AsyncClient"})
 SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
@@ -123,7 +127,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.subprocess_aliases: set[str] = {"subprocess"}
         self.yaml_aliases: set[str] = {"yaml"}
         self.http_client_aliases: set[str] = {"requests", "httpx"}
-        self.urlopen_funcs: set[str] = {"urlopen"}
+        self.urlopen_funcs: set[str] = {"urlopen", "urlretrieve"}
         self.re_module_aliases: set[str] = set()
         self.re_direct_funcs: dict[str, str] = {}
         self.jwt_module_aliases: set[str] = {"jwt", "pyjwt"}
@@ -549,22 +553,50 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id in self.subprocess_aliases
             and node.func.attr in SUBPROCESS_CALL_NAMES
-            and any(kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords)
             and node.args
-            and not isinstance(node.args[0], ast.Constant)
         ):
-            self.findings.append(
-                Finding(
-                    rule_id="PY-EXEC-001",
-                    severity="CRITICAL",
-                    language="python",
-                    path=self.rel_path,
-                    line=node.lineno,
-                    message=f"`subprocess.{node.func.attr}(..., shell=True)` invoked with dynamic command (CWE-78 command injection).",
-                    remediation="Pass an explicit argv list with `shell=False` (the default) to prevent shell metacharacter injection.",
-                )
+            has_shell_true = any(
+                kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
             )
-            return
+            if has_shell_true and not isinstance(node.args[0], ast.Constant):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-001",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"`subprocess.{node.func.attr}(..., shell=True)` invoked with dynamic command (CWE-78 command injection).",
+                        remediation="Pass an explicit argv list with `shell=False` (the default) to prevent shell metacharacter injection.",
+                    )
+                )
+                return
+            # Also catch list-form shell wrappers like `subprocess.run(["/bin/sh", "-c", dynamic_cmd])`
+            first_arg = node.args[0]
+            if isinstance(first_arg, (ast.List, ast.Tuple)) and len(first_arg.elts) >= 3:
+                e0, e1, e2 = first_arg.elts[0], first_arg.elts[1], first_arg.elts[2]
+                if (
+                    isinstance(e0, ast.Constant)
+                    and isinstance(e0.value, str)
+                    and isinstance(e1, ast.Constant)
+                    and isinstance(e1.value, str)
+                    and not isinstance(e2, ast.Constant)
+                ):
+                    shell_base = e0.value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+                    if shell_base in SHELL_EXECUTABLES and e1.value.lower() in SHELL_COMMAND_FLAGS:
+                        self.findings.append(
+                            Finding(
+                                rule_id="PY-EXEC-001",
+                                severity="CRITICAL",
+                                language="python",
+                                path=self.rel_path,
+                                line=node.lineno,
+                                message=f"`subprocess.{node.func.attr}([\"{e0.value}\", \"{e1.value}\", ...])` invokes a shell with a dynamic command (CWE-78 command injection).",
+                                remediation="Invoke the target executable directly as an argv list without wrapping it in `sh -c`/`bash -c`/`cmd /c`.",
+                            )
+                        )
+                        return
 
         # 2. PY-SQL-001: dynamic SQL formatting in .execute()/.executemany()/.raw()
         if (
@@ -669,7 +701,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 and node.func.attr in HTTP_CLIENT_METHODS
             )
             is_urlopen = (
-                (isinstance(node.func, ast.Attribute) and node.func.attr == "urlopen")
+                (isinstance(node.func, ast.Attribute) and node.func.attr in self.urlopen_funcs)
                 or (isinstance(node.func, ast.Name) and node.func.id in self.urlopen_funcs)
             )
             if (is_http_req or is_urlopen) and node.args:
@@ -677,10 +709,20 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 is_safe_url = (
                     self._is_fixed_host_url_expr(url_arg)
                     or (isinstance(url_arg, ast.Name) and url_arg.id in self.safe_const_urls)
+                    or (
+                        is_urlopen
+                        and isinstance(url_arg, ast.Call)
+                        and _base_class_name(url_arg.func) == "Request"
+                        and bool(url_arg.args)
+                        and (
+                            self._is_fixed_host_url_expr(url_arg.args[0])
+                            or (isinstance(url_arg.args[0], ast.Name) and url_arg.args[0].id in self.safe_const_urls)
+                        )
+                    )
                 )
                 if not is_safe_url:
                     url_idents = _names_in_node(url_arg)
-                    if url_idents and _matches_any(url_idents, list(UNTRUSTED_URL_KEYWORDS)):
+                    if is_urlopen or (url_idents and _matches_any(url_idents, list(UNTRUSTED_URL_KEYWORDS))):
                         self.findings.append(
                             Finding(
                                 rule_id="PY-SSRF-001",

@@ -38,6 +38,9 @@ uvx ai-sec-gate check https://github.com/owner/repo --report audit-report.md
 # Explain any rule or posture check (CWE, OWASP mapping, real-world impact, & remediation)
 uvx ai-sec-gate explain PY-CRYPTO-002
 uvx ai-sec-gate explain --all
+
+# Verify built Python wheels contain no stray files, secrets/.env, or local home paths before publishing
+uvx ai-sec-gate check-wheel dist/*.whl
 ```
 
 > Remote targets (`https://...`, `github:...`, `pypi:...`) are scanned statically in an isolated temporary directory with git hooks and symlinks disabled; `--prove` is refused on remote targets so untrusted repository hooks are never executed.

@@ -14,6 +14,7 @@ from ai_sec_gate.remote import RemoteTargetError, acquire_remote_target, is_remo
 from ai_sec_gate.reporter import format_all_rules, format_markdown_report, format_rule_explanation
 from ai_sec_gate.runner import evaluate_repository, normalize_rule_filters
 from ai_sec_gate.safety import sanitize_terminal
+from ai_sec_gate.wheel import format_wheel_report_text, verify_wheel
 
 
 _BROAD_HOME_SUBDIRS = frozenset(
@@ -243,6 +244,10 @@ def build_parser() -> argparse.ArgumentParser:
     explain_p.add_argument("rule_id", nargs="?", help="Rule or posture check ID (e.g. PY-CRYPTO-002, RS-UNSAFE-001, POSTURE-CI-SHA).")
     explain_p.add_argument("--all", action="store_true", dest="show_all", help="List all documented rules and posture checks.")
 
+    wheel_p = sub.add_parser("check-wheel", help="Verify built Python .whl files contain no stray files, secrets/.env, or home paths.")
+    wheel_p.add_argument("wheels", nargs="*", help="Path(s) to .whl files (defaults to dist/*.whl).")
+    wheel_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
+
     return parser
 
 
@@ -268,11 +273,26 @@ def _write_sidecar_outputs(report: SecurityReport, args: argparse.Namespace) -> 
 
 def main(argv: list[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if not args_list or (args_list[0] not in ("check", "prove", "explain", "-h", "--help", "--version")):
+    if not args_list or (args_list[0] not in ("check", "prove", "explain", "check-wheel", "-h", "--help", "--version")):
         args_list = ["check", *args_list]
 
     parser = build_parser()
     args = parser.parse_args(args_list)
+
+    if args.command == "check-wheel":
+        wheel_paths = [pathlib.Path(p) for p in args.wheels]
+        if not wheel_paths:
+            dist_dir = pathlib.Path("dist")
+            wheel_paths = sorted(dist_dir.glob("*.whl")) if dist_dir.is_dir() else []
+        if not wheel_paths:
+            print("Error: no .whl files specified or found in dist/.", file=sys.stderr)
+            return 2
+        reports = [verify_wheel(wp) for wp in wheel_paths]
+        if args.format == "json":
+            print(json.dumps([r.to_dict() for r in reports], indent=2))
+        else:
+            print(format_wheel_report_text(reports))
+        return 0 if all(r.passed for r in reports) else 1
 
     if args.command == "explain":
         if args.show_all or not args.rule_id:

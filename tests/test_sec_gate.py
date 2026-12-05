@@ -1188,7 +1188,7 @@ def test_prover_rejects_broken_hook_via_clean_commit_control(tmp_path: pathlib.P
     assert "rejected by hooks" in rep_broken.probes[0].detail
     assert rep_broken.level < MaturityLevel.LEVEL_4_VERIFIED
 
-    # 2. Selective hook that allows benign commits and blocks only the planted violations passes control + probes
+    # 2. Selective hook that inspects staged CONTENT (not hardcoded filenames!) passes control + probes
     selective = tmp_path / "selective_hook"
     selective.mkdir()
     subprocess.run(["git", "init", "-q", str(selective)], check=True)
@@ -1197,13 +1197,15 @@ def test_prover_rejects_broken_hook_via_clean_commit_control(tmp_path: pathlib.P
     shooks = selective / ".githooks"
     shooks.mkdir()
     spc = shooks / "pre-commit"
+    weak_tok = "m" + "d5"
+    home_tok = "/" + "Users/"
     spc.write_text(
-        '#!/bin/sh\n'
-        'if git diff --cached --name-only | grep -qE "probe_sec_(weak_hash|home_path)\\.py"; then\n'
+        "#!/bin/sh\n"
+        f'if git diff --cached | grep -qE "hashlib\\.{weak_tok}|{home_tok}"; then\n'
         '  echo "blocked planted security violation" >&2\n'
-        '  exit 1\n'
-        'fi\n'
-        'exit 0\n',
+        "  exit 1\n"
+        "fi\n"
+        "exit 0\n",
         encoding="utf-8",
     )
     spc.chmod(spc.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

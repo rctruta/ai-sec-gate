@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import secrets
 import subprocess
 import tempfile
 from typing import Any
@@ -121,12 +122,22 @@ def _safe_probe_target_file(clone_dir: pathlib.Path, rel_path: str) -> pathlib.P
     return cur
 
 
+def _randomize_probe_rel_path(rel_path: str) -> str:
+    """Randomize probe filename per run so hooks cannot cheat --prove by matching static probe names."""
+    p = pathlib.PurePosixPath(rel_path.replace("\\", "/"))
+    suffix = p.suffix or ".py"
+    rand_name = f"sec_probe_{secrets.token_hex(6)}{suffix}"
+    if str(p.parent) in ("", "."):
+        return rand_name
+    return str(p.parent / rand_name)
+
+
 def _verify_clean_commit_control(
     clone_dir: pathlib.Path,
     probes_cfg: list[dict[str, Any]],
 ) -> list[ProbeResult] | None:
     """Verify hooks accept a benign commit so broken hooks cannot falsely pass probes."""
-    rel_path = "probe_sec_clean_control.py"
+    rel_path = f"sec_ctrl_{secrets.token_hex(6)}.py"
     target_file = _safe_probe_target_file(clone_dir, rel_path)
     if target_file is None:
         return [
@@ -273,7 +284,7 @@ def run_active_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[Pr
         for p in probes_cfg:
             pid = p["id"]
             desc = p["description"]
-            rel_path = p["rel_path"]
+            rel_path = _randomize_probe_rel_path(p["rel_path"])
             payload = _probe_payload(p["kind"])
             results.append(_execute_single_probe(clone_dir, pid, desc, rel_path, payload))
 
