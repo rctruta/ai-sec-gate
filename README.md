@@ -88,7 +88,7 @@ Drop `ai-sec-gate` into any GitHub Actions workflow in one step, optionally uplo
 
 - name: Upload SARIF to GitHub Code Scanning
   if: always()
-  uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+  uses: github/codeql-action/upload-sarif@<40-char-sha>  # pin to latest release SHA
   with:
     sarif_file: ai-sec-gate.sarif
 ```
@@ -136,7 +136,7 @@ uv run ai-sec-gate prove /path/to/repo
 A static badge pasted once into a README creates a false sense of security if posture later degrades. Production-grade enforcement for solo and multi-agent repositories relies on three operational habits:
 
 1. **Scheduled CVE Drift Checks (`schedule: cron`)**: While branch protection prevents code and hook regressions between commits, locked third-party dependencies can drop from Level 4 to Level 2 overnight when a new CVE is disclosed. Pairing `pull_request` gates with a weekly GitHub Actions `schedule` trigger re-runs `--with-deps-audit` automatically against fresh advisory databases.
-2. **Truth-Backed Endpoint Badges (`--badge FILE`)**: `--badge` writes a Shields.io Endpoint JSON payload (`Level 4 · verified` green down to `Level 1 · broken` red) *before* exiting non-zero. Publishing that JSON from `main` and scheduled CI runs (for example to an unprotected `badges` branch) ensures the README shield reflects live repository health and automatically downgrades when a scheduled audit fails.
+2. **Truth-Backed, Version-Stamped Endpoint Badges (`--badge FILE`)**: `--badge` writes a Shields.io Endpoint JSON payload (`Level 4 · verified (vX.Y.Z)` green down to `Level 1 · broken (vX.Y.Z)` red) *before* exiting non-zero, stamping the exact `ai-sec-gate` version that ran. Publishing that JSON from `main` and scheduled CI runs ensures the README shield reflects live repository health and automatically downgrades when a scheduled audit fails.
 3. **Defense-in-Depth Boundaries**:
    - *Covered by automated gates*: `.env` & secret hygiene (`gitleaks`), broken and context-naive crypto/auth primitives, Rust `// SAFETY:` invariants, lockfile & 40-char GitHub Action SHA pinning, ecosystem CVE audits, and active pre-commit hook verification.
    - *Outside static analysis (requires explicit setup & tests)*: Remote GitHub branch protection (`Require PR` + required status checks + `Include administrators`) must be enabled via GitHub repository settings or API, and application-specific authorization logic (such as cross-tenant IDOR boundaries) requires dedicated integration tests.
