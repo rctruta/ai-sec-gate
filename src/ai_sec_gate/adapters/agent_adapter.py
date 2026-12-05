@@ -959,7 +959,11 @@ class AgentSurfaceAdapter(LanguageAdapter):
                 continue
 
             is_codeql_job = any(
-                ("github/codeql-action/analyze" in jl or "github/codeql-action/upload-sarif" in jl)
+                (
+                    "github/codeql-action/analyze" in jl
+                    or "github/codeql-action/upload-sarif" in jl
+                    or bool(re.match(r"^\s+uses:\s+\S+/\.github/workflows/\S+@[0-9a-f]{40}\b", jl))
+                )
                 for jl in job_lines
             )
 

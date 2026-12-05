@@ -1143,6 +1143,27 @@ def test_class4_ci_perm_001_inline_pr_target_and_codeql(tmp_path: pathlib.Path) 
         encoding="utf-8",
     )
 
+    # Safe SHA-pinned reusable security workflow caller granting security-events: write on pull_request
+    (wf_dir / "reusable_caller.yml").write_text(
+        textwrap.dedent(
+            """\
+            name: ci
+            on:
+              pull_request:
+            permissions:
+              contents: read
+            jobs:
+              security:
+                uses: org/repo/.github/workflows/reusable-security.yml@1111111111111111111111111111111111111111
+                permissions:
+                  actions: read
+                  contents: read
+                  security-events: write
+            """
+        ),
+        encoding="utf-8",
+    )
+
     rep = evaluate_repository(repo, no_external_sast=True)
     perm_hits = [f for f in rep.findings if f.rule_id == "CI-PERM-001"]
     hit_paths = {f.path for f in perm_hits}
@@ -1151,6 +1172,7 @@ def test_class4_ci_perm_001_inline_pr_target_and_codeql(tmp_path: pathlib.Path) 
     assert ".github/workflows/prt_missing_perms.yml" in hit_paths
     assert ".github/workflows/codeql.yml" not in hit_paths
     assert ".github/workflows/safe_inline.yml" not in hit_paths
+    assert ".github/workflows/reusable_caller.yml" not in hit_paths
 
 
 def test_class4_py_env_001_positive_bypass_and_negative(tmp_path: pathlib.Path) -> None:
