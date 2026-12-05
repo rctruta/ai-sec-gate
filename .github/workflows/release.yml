@@ -99,6 +99,7 @@ jobs:
       - name: Publish atomic version badges to badges branch
         env:
           TAG: ${{ steps.check.outputs.tag }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           REMOTE_URL="$(git config --get remote.origin.url)"
           AUTH_HEADER="$(git config --get http.https://github.com/.extraheader || true)"
@@ -110,10 +111,11 @@ jobs:
           if git -C "$BADGE_TMP" fetch -q --depth 1 "$REMOTE_URL" badges 2>/dev/null; then
             git -C "$BADGE_TMP" checkout -q -B badges FETCH_HEAD
           fi
-          python3 - "$BADGE_TMP" "$TAG" <<'PY'
+          python3 - "$BADGE_TMP" "$TAG" "$TARGET_SHA" <<'PY'
           import json, pathlib, sys
           out = pathlib.Path(sys.argv[1])
           tag = sys.argv[2]
+          sha = sys.argv[3]
           badges = {
               "pypi.json": {
                   "schemaVersion": 1,
@@ -127,6 +129,16 @@ jobs:
                   "message": tag,
                   "color": "blue",
               },
+              "sha.json": {
+                  "schemaVersion": 1,
+                  "label": "pin",
+                  "message": sha[:12],
+                  "color": "0969DA",
+              },
+              "latest.json": {
+                  "tag": tag,
+                  "sha": sha,
+              },
               "marketplace.json": {
                   "schemaVersion": 1,
                   "label": "Marketplace",
@@ -139,7 +151,7 @@ jobs:
           for name, payload in badges.items():
               (out / name).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
           PY
-          git -C "$BADGE_TMP" add pypi.json release.json marketplace.json
+          git -C "$BADGE_TMP" add pypi.json release.json sha.json latest.json marketplace.json
           if ! git -C "$BADGE_TMP" diff --cached --quiet; then
             git -C "$BADGE_TMP" commit -q -m "chore: update release badges to ${TAG}"
             git -C "$BADGE_TMP" push "$REMOTE_URL" badges:refs/heads/badges

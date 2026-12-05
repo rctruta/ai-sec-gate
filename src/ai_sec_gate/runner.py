@@ -7,7 +7,12 @@ import re
 from typing import Any
 
 from ai_sec_gate.adapters import get_adapters
-from ai_sec_gate.baseline import apply_filters_and_suppressions, write_baseline_file
+from ai_sec_gate.adapters.base import (
+    git_ignored_relpaths,
+    is_normally_ignored_relpath,
+    scoped_scan_options,
+)
+from ai_sec_gate.baseline import apply_filters_and_suppressions, matches_exclude, write_baseline_file
 from ai_sec_gate.config import load_config
 from ai_sec_gate.models import (
     AdapterResult,
@@ -204,7 +209,7 @@ def _adapters_for_rule_filters(rule_filters: list[str]) -> set[str] | None:
             needed.add("rust")
         elif rf.startswith("GO-") or rf == "GO":
             needed.add("go")
-        elif rf.startswith(("SEC-", "MCP-", "CI-")) or rf in ("SEC", "MCP", "AGENT", "CI"):
+        elif rf.startswith(("SEC-", "MCP-", "CI-", "CFG-")) or rf in ("SEC", "MCP", "AGENT", "CI", "CFG"):
             needed.add("agent-surface")
         else:
             return None
@@ -216,6 +221,63 @@ def _rule_matches_filters(rule_id: str, rule_filters: list[str]) -> bool:
         return True
     rid = rule_id.upper()
     return any(rid == f or rid.startswith(f + "-") for f in rule_filters)
+
+
+def _apply_ignored_dir_context(
+    root: pathlib.Path,
+    adapter_results: list[AdapterResult],
+    cfg: dict[str, Any],
+    rule_filters: list[str],
+) -> None:
+    """Tag findings inside normally-ignored or excluded paths as `context='ignored-dir'` and emit SEC-SCOPE-001 summary."""
+    ignore_dirs = set(cfg["posture"]["ignore_dirs"])
+    exclude_patterns = [str(p) for p in cfg.get("scan", {}).get("exclude", [])]
+    git_ignored = git_ignored_relpaths(root) if (root / ".git").exists() else set()
+
+    hidden_hits: list[Finding] = []
+    for res in adapter_results:
+        if not res.findings:
+            continue
+        updated: list[Finding] = []
+        for f in res.findings:
+            if (
+                f.rule_id != "SEC-SCOPE-001"
+                and f.path != ".git"
+                and not f.path.startswith(".git/")
+                and (
+                    is_normally_ignored_relpath(f.path, ignore_dirs)
+                    or f.path in git_ignored
+                    or (exclude_patterns and matches_exclude(f.path, exclude_patterns))
+                )
+            ):
+                tagged = replace(f, context="ignored-dir")
+                updated.append(tagged)
+                hidden_hits.append(tagged)
+            else:
+                updated.append(f)
+        res.findings = updated
+
+    if hidden_hits and (not rule_filters or _rule_matches_filters("SEC-SCOPE-001", rule_filters)):
+        first = hidden_hits[0]
+        sample_paths = sorted({h.path for h in hidden_hits})[:3]
+        summary_finding = Finding(
+            rule_id="SEC-SCOPE-001",
+            severity="HIGH",
+            language="agent-surface",
+            path=first.path,
+            line=first.line,
+            message=(
+                f"Detected {len(hidden_hits)} hidden finding(s) inside normally-ignored or excluded directories "
+                f"(e.g. {', '.join(sample_paths)}) (CWE-693)."
+            ),
+            remediation="Audit ignored/excluded directories and remove active code or security defects from ignored paths.",
+            context="ignored-dir",
+        )
+        agent_res = next((r for r in adapter_results if r.language == "agent-surface"), None)
+        if agent_res is None:
+            agent_res = AdapterResult(language="agent-surface", detected=True, files_scanned=0)
+            adapter_results.append(agent_res)
+        agent_res.findings.append(summary_finding)
 
 
 def evaluate_repository(
@@ -230,6 +292,8 @@ def evaluate_repository(
     only_rules: list[str] | None = None,
     only_posture: list[str] | None = None,
     trust_repo_config: bool = True,
+    strict_suppressions: bool = False,
+    include_ignored: bool = False,
 ) -> SecurityReport:
     resolved_target = target.resolve()
     is_single_file = resolved_target.is_file()
@@ -242,6 +306,7 @@ def evaluate_repository(
         root = resolved_target
 
     cfg = load_config(root, trust_repo_config=trust_repo_config)
+    cfg["_trust_repo_config"] = bool(trust_repo_config)
     l1_rules = set(cfg["posture"].get("level_1_rules", []))
 
     # Determine which phases run in full vs targeted mode
@@ -257,41 +322,50 @@ def evaluate_repository(
     posture = evaluate_posture(root, cfg, only=posture_filters) if run_posture else []
 
     adapter_results: list[AdapterResult] = []
+    skip_counters: dict[str, Any] = {"dirs": 0, "files": 0}
     if run_code:
         allowed_langs = _adapters_for_rule_filters(rule_filters)
-        for adapter in get_adapters():
-            if allowed_langs is not None and adapter.language not in allowed_langs:
-                continue
-            if is_single_file:
-                res = adapter.scan_file(
-                    root,
-                    resolved_target,
-                    cfg,
-                    no_external_sast=no_external_sast,
-                )
-                if res is not None:
-                    adapter_results.append(res)
-            elif adapter.detect(root):
-                adapter_results.append(
-                    adapter.scan(
+        with scoped_scan_options(include_ignored=include_ignored, skip_counters=skip_counters):
+            for adapter in get_adapters():
+                if allowed_langs is not None and adapter.language not in allowed_langs:
+                    continue
+                if is_single_file:
+                    res = adapter.scan_file(
                         root,
+                        resolved_target,
                         cfg,
-                        with_deps_audit=with_deps_audit,
-                        with_clippy=with_clippy,
                         no_external_sast=no_external_sast,
                     )
-                )
+                    if res is not None:
+                        adapter_results.append(res)
+                elif adapter.detect(root):
+                    adapter_results.append(
+                        adapter.scan(
+                            root,
+                            cfg,
+                            with_deps_audit=with_deps_audit,
+                            with_clippy=with_clippy,
+                            no_external_sast=no_external_sast,
+                        )
+                    )
 
     if rule_filters:
         for res in adapter_results:
             res.findings = [f for f in res.findings if _rule_matches_filters(f.rule_id, rule_filters)]
 
     _apply_path_context(root, adapter_results, cfg)
+    if include_ignored and not is_single_file:
+        _apply_ignored_dir_context(root, adapter_results, cfg, rule_filters)
+
+    suppressed_rules: dict[str, int] = {}
     suppressed_count, pre_baseline_findings = apply_filters_and_suppressions(
         root,
         adapter_results,
         cfg,
         baseline_path=baseline_path,
+        strict_suppressions=strict_suppressions,
+        include_ignored=include_ignored,
+        suppressed_rules_out=suppressed_rules,
     )
     if write_baseline_path is not None:
         write_baseline_file(write_baseline_path, root, pre_baseline_findings)
@@ -311,4 +385,6 @@ def evaluate_repository(
         adapters=adapter_results,
         probes=probes,
         suppressed_count=suppressed_count,
+        ignored_files_skipped=int(skip_counters.get("files", 0)),
+        suppressed_rules=suppressed_rules,
     )

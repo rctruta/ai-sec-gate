@@ -153,6 +153,9 @@ level_1_rules = [
     "PY-AI-001",
     "PY-AI-002",
     "PY-EXEC-001",
+    "PY-EXEC-002",
+    "PY-SETUP-001",
+    "PY-SSTI-001",
     "PY-SQL-001",
     "PY-TLS-001",
     "PY-DESER-001",
@@ -163,6 +166,7 @@ level_1_rules = [
     "JS-AUTH-005",
     "RS-CRYPTO-001",
     "RS-TLS-001",
+    "RS-BUILD-001",
     "GO-CRYPTO-001",
     "GO-TLS-001",
     "GO-EXEC-001",
@@ -170,6 +174,9 @@ level_1_rules = [
     "SEC-UNICODE-001",
     "MCP-SECRET-001",
     "CI-INJECT-001",
+    "CFG-GIT-001",
+    "CFG-YARN-001",
+    "CFG-MAKE-001",
 ]
 ignore_dirs = [
     ".git",
@@ -253,10 +260,10 @@ clone_timeout_seconds = 90
 http_timeout_seconds = 30
 
 [context]
-# Non-runtime tooling/docs directories where availability/SSRF findings carry lower direct exploitability
-# than production runtime/API surfaces. Never downgrades secrets, Trojan Source Unicode, or RCE/injection.
-tooling_dirs = ["docs", "doc", "documentation", "dev", "scripts", "script", "tools", "hack", "ci"]
-downgrade_rules = ["PY-DOS-001", "JS-DOS-001", "RS-DOS-001", "PY-SSRF-001"]
+# Non-runtime tooling/docs/benchmark directories where availability/SSRF/env-inheritance findings carry
+# lower direct exploitability than production runtime/API surfaces. Never downgrades secrets, Trojan Source Unicode, or RCE/injection.
+tooling_dirs = ["docs", "doc", "documentation", "dev", "scripts", "script", "tools", "hack", "ci", "benchmarks", "benchmark", "bench"]
+downgrade_rules = ["PY-DOS-001", "JS-DOS-001", "RS-DOS-001", "PY-SSRF-001", "PY-ENV-001"]
 
 # Rule knowledge base for owner-ready Markdown reports and `ai-sec-gate explain`.
 [rule_docs.SEC-UNICODE-001]
@@ -291,7 +298,7 @@ action = "Bind untrusted expressions to an intermediate `env:` variable (e.g. `I
 title = "Overprivileged GitHub Actions Token Permissions (`write-all` / PR Write Scope)"
 cwe = "CWE-250"
 owasp = "OWASP A05:2021 Security Misconfiguration"
-why = "Granting `write-all` or `contents: write` / `packages: write` / `id-token: write` to a `pull_request` job violates least privilege and expands blast radius if PR test code or dependencies are compromised."
+why = "Granting `write-all` or write permissions (`contents: write`, `packages: write`, `id-token: write`, etc.) on `pull_request` / `pull_request_target` workflows (including inline YAML mappings) expands blast radius if PR test code or dependencies are compromised."
 action = "Set top-level `permissions: { contents: read }` for PR jobs and move write operations (badge updates, releases) into a separate `main`-only job guarded by `if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'`."
 
 [rule_docs.PY-CRYPTO-001]
@@ -351,11 +358,11 @@ why = "In Python, `os.path.join(base, '/etc/passwd')` and `Path(base) / '/etc/pa
 action = "Resolve the joined path (`(Path(base) / user_input).resolve()`) and verify `resolved.is_relative_to(Path(base).resolve())` before accessing disk."
 
 [rule_docs.PY-ARCHIVE-001]
-title = "Unsafe Archive Extraction / Zip-Tar Slip (`extractall` / `extract`)"
+title = "Unsafe Archive Extraction / Zip-Tar Slip (`extractall` / `extract` / `unpack_archive`)"
 cwe = "CWE-22"
 owasp = "OWASP A01:2021 Broken Access Control"
-why = "Calling `tarfile.extractall()`/`extract()` without `filter='data'` or `zipfile.extractall()` without verifying member path confinement allows malicious archives containing `../` or symlinks to overwrite arbitrary files outside the target directory."
-action = "Pass `filter='data'` to `tarfile.extractall()` (Python 3.12+) or validate every member's resolved path with `.resolve().is_relative_to(dest.resolve())` and reject symlinks before extracting."
+why = "Calling `tarfile.extractall()`/`extract()`, `zipfile.extractall()`, or `shutil.unpack_archive()` without `filter='data'` or member path confinement allows malicious archives containing `../` or symlinks to overwrite arbitrary files outside the target directory."
+action = "Pass `filter='data'` to `tarfile.extractall()` / `shutil.unpack_archive()` (Python 3.12+) or validate every member's resolved path with `.resolve().is_relative_to(dest.resolve())` and reject symlinks before extracting."
 
 [rule_docs.PY-AI-001]
 title = "Unpinned `trust_remote_code=True` Model Loading"
@@ -615,6 +622,111 @@ cwe = "CWE-1104"
 owasp = "OWASP A06:2021 Vulnerable & Outdated Components"
 why = "Reachable CVEs in third-party Go modules can be exploited directly through your build."
 action = "Upgrade affected modules with `go get <module>@<fixed_version> && go mod tidy` and re-run `govulncheck ./...`."
+
+[rule_docs.CFG-GIT-001]
+title = "Malicious Git Config or Hook Execution (`fsmonitor` / `sshCommand` / `alias`)"
+cwe = "CWE-78"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "Untrusted `.git/config`, `.gitconfig`, `.gitmodules`, or `.git/hooks/*` entries such as `core.fsmonitor`, `core.sshCommand`, external `hooksPath`, `filter.*.smudge`, or `!` shell aliases execute arbitrary commands during routine `git` operations."
+action = "Remove untrusted `fsmonitor`, `sshCommand`, `filter`, and `!` alias commands, keep `hooksPath` confined inside the repository, and scan untrusted checkouts with `core.fsmonitor=false` and `core.hooksPath=/dev/null`."
+
+[rule_docs.CFG-YARN-001]
+title = "Unsafe Yarn / Package-Manager Config or Lifecycle Hook RCE"
+cwe = "CWE-829"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "Untrusted `plugins:` or `yarnPath:` in `.yarnrc.yml`, `unsafeHttpWhitelist`, or `package.json` lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`) running download-and-execute pipes or inline interpreters execute arbitrary code during dependency installation."
+action = "Disable lifecycle scripts (`enableScripts: false` / `--ignore-scripts`) for untrusted packages, pin official Yarn releases under `.yarn/releases/`, and replace inline curl-pipe or `-e`/`-c` install hooks with audited build steps."
+
+[rule_docs.CFG-MAKE-001]
+title = "Makefile Data-to-Code / Untrusted Shell Escalation"
+cwe = "CWE-78"
+owasp = "OWASP A03:2021 Injection"
+why = "Download-and-execute pipes (`curl | sh`), network or dynamic `$(shell ...)` / `$(eval $(shell ...))` expansions, and unvalidated `sh -c` variable interpolations in Makefiles execute arbitrary commands when building or inspecting a project."
+action = "Eliminate download-and-execute pipes and `$(eval $(shell ...))` constructs from Makefiles, verify artifact checksums out-of-band, and avoid `sh -c` string interpolation on Make variables."
+
+[rule_docs.CFG-IAM-001]
+title = "Over-Scoped Wildcard IAM Policy or Kubernetes RBAC Permission"
+cwe = "CWE-250"
+owasp = "OWASP A01:2021 Broken Access Control"
+why = "Granting `Effect: Allow` with wildcard `Action: '*'` / `Resource: '*'` in IAM or Terraform policies or `verbs: ['*']` with `resources: ['*']` in Kubernetes RBAC Roles violates least privilege and enables full account or cluster takeover."
+action = "Scope IAM `Action` and `Resource` statements (and Kubernetes `rules` `verbs` and `resources`) to the minimum explicit actions and resource ARNs required."
+
+[rule_docs.SEC-SUPPRESS-001]
+title = "Inline Security-Lint Suppression (`noqa` Security / `nosec` / `eslint-disable`)"
+cwe = "CWE-693"
+owasp = "OWASP A05:2021 Security Misconfiguration"
+why = "Blanket linter suppressions and security-rule silencers (Ruff/Flake8 `noqa` on `S` rules, Bandit inline ignores, ESLint security disables, or Rust `allow(clippy::undocumented_unsafe_blocks)`) hide real vulnerabilities from static analysis and code review."
+action = "Fix the underlying security flaw directly instead of silencing security lints; if a narrow non-security exemption is strictly necessary, name only the specific non-security rule code (such as `BLE001`)."
+
+[rule_docs.SEC-SCOPE-001]
+title = "Scanner Scope Blind Spot (`exclude` / `ignore_dirs` Tampering)"
+cwe = "CWE-693"
+owasp = "OWASP A05:2021 Security Misconfiguration"
+why = "Overly broad `scan.exclude` globs (`*`, `**`, `src/**`) or placing standard source directories in `posture.ignore_dirs` silently hides vulnerabilities from static scans, while ignored directories may harbor unreviewed code."
+action = "Remove wildcard or source-wiping exclusions from `.ai-sec-gate.toml`, keep `posture.ignore_dirs` limited to build/dependency caches, and audit ignored directories with `--include-ignored`."
+
+[rule_docs.PY-SETUP-001]
+title = "Unsafe Packaging Code Execution in `setup.py`"
+cwe = "CWE-94"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "Executing subprocesses, `eval`/`exec`, network clients, or side-effectful `cmdclass` hooks inside `setup.py` runs arbitrary code during `pip install` or package metadata evaluation."
+action = "Move package metadata to declarative `pyproject.toml` (`[project]`), keep `setup.py` strictly declarative if retained, and remove subprocess/network/eval calls and custom `cmdclass` side effects."
+
+[rule_docs.RS-BUILD-001]
+title = "Unsafe Cargo `build.rs` Execution, Network Access, or Credential Read"
+cwe = "CWE-78"
+owasp = "OWASP A08:2021 Software & Data Integrity Failures"
+why = "Cargo `build.rs` scripts execute automatically during `cargo build` or `cargo check`; invoking shells/package managers, opening network connections, or reading `$HOME` credentials enables build-time supply-chain RCE and secret exfiltration."
+action = "Keep `build.rs` deterministic and offline (`cc::Build`, `OUT_DIR`, `cargo:rerun-if-changed`), avoid shell and network primitives, and never read user credential files or secret environment variables."
+
+[rule_docs.PY-EXEC-002]
+title = "Dynamic Module Import or Unsafe FFI Execution (`importlib` / `ctypes`)"
+cwe = "CWE-94"
+owasp = "OWASP A03:2021 Injection"
+why = "Passing dynamic module names or file paths to `importlib.import_module()`, `__import__()`, `spec_from_file_location()`, or `ctypes.CDLL()`/`LoadLibrary()`, or invoking `.system()`/`ctypes.pythonapi`, enables arbitrary code or shared-library execution."
+action = "Use static imports or validate dynamic module names against a strict constant allowlist, and avoid loading untrusted shared libraries or calling `ctypes.pythonapi` / C `system()`."
+
+[rule_docs.PY-TEMP-001]
+title = "Insecure Temporary File Creation (`tempfile.mktemp`)"
+cwe = "CWE-377"
+owasp = "OWASP A04:2021 Insecure Design"
+why = "`tempfile.mktemp()` generates a temporary pathname without opening it atomically, creating a race condition where an attacker can pre-create a symlink at that path before the caller opens it."
+action = "Replace `tempfile.mktemp()` with atomic `tempfile.NamedTemporaryFile()`, `tempfile.mkstemp()`, or `tempfile.TemporaryDirectory()`."
+
+[rule_docs.PY-SSTI-001]
+title = "Server-Side Template Injection & Unescaped Jinja2 Environment"
+cwe = "CWE-94"
+owasp = "OWASP A03:2021 Injection"
+why = "Passing untrusted input to `jinja2.Template(...)` or `<env>.from_string(...)` enables template-sandbox escape and remote code execution, while constructing `jinja2.Environment()` without `autoescape=True` / `select_autoescape()` enables XSS."
+action = "Render templates from static files using `FileSystemLoader` with `autoescape=jinja2.select_autoescape()` (or `SandboxedEnvironment(autoescape=True)`), and never pass user input to `Template()` or `from_string()`."
+
+[rule_docs.PY-ENV-001]
+title = "Full `os.environ` Inheritance in Subprocesses"
+cwe = "CWE-200"
+owasp = "OWASP A01:2021 Broken Access Control"
+why = "Passing full `os.environ` (or `os.environ.copy()`, `dict(os.environ)`, `{**os.environ, ...}`) to external tools (`git`, `make`, `npm`, `pip`, `sh`) leaks parent-process API tokens, cloud credentials, and CI secrets to child processes."
+action = "Pass a minimal allowlisted environment dictionary containing only required non-secret variables (such as `PATH`, `LANG`, and tool-specific non-interactive flags)."
+
+[rule_docs.PY-TOCTOU-001]
+title = "Symlink-Swap File Check-Then-Use Race (TOCTOU)"
+cwe = "CWE-367"
+owasp = "OWASP A04:2021 Insecure Design"
+why = "Checking `exists()`, `is_file()`, or `os.path.exists()` before calling `open()`, `read_text()`, or `write_text()` creates a race window in which a symlink swap can redirect file access to an unintended target."
+action = "Use EAFP (`try: open(...) except FileNotFoundError`) or open atomically with `os.open(..., os.O_NOFOLLOW)` and `os.fstat()` / `lstat()` verification."
+
+[rule_docs.PY-SSRF-002]
+title = "DNS-Rebinding TOCTOU Before Re-Resolving HTTP Client"
+cwe = "CWE-367"
+owasp = "OWASP A10:2021 Server-Side Request Forgery (SSRF)"
+why = "Validating a hostname with `socket.getaddrinfo()`/`gethostbyname()` and then calling a high-level HTTP client (`requests`, `httpx`, `urlopen`) that re-resolves DNS independently allows DNS rebinding to redirect the second lookup to internal or metadata IPs."
+action = "Connect directly to the validated IP (preserving `Host` and TLS `server_hostname`) or verify `sock.getpeername()` immediately after connecting before sending the HTTP request."
+
+[rule_docs.PY-SSRF-003]
+title = "HTTP Redirect-Chain Host or Scheme Bypass"
+cwe = "CWE-918"
+owasp = "OWASP A10:2021 Server-Side Request Forgery (SSRF)"
+why = "Following HTTP redirects automatically after validating only the initial URL lets an external server respond with `302 Location: http://169.254.169.254/...` and bypass host, IP, and HTTPS validation."
+action = "Set `allow_redirects=False` / `follow_redirects=False`, or re-validate scheme, host allowlist, and resolved IP on every redirect hop."
 
 [posture_docs.POSTURE-ENV]
 title = "Keep `.env` Secrets Out of Git"

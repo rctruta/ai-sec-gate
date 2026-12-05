@@ -137,9 +137,21 @@ def safe_git_read_cmd(git_bin: str, repo_dir: pathlib.Path, *git_args: str) -> l
     return [git_bin, *SAFE_GIT_READ_FLAGS, "-C", str(repo_dir), *git_args]
 
 
+_GIT_HOOK_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
 def safe_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a subprocess environment hardened for non-interactive, smudge-free git execution."""
     env = dict(os.environ if base_env is None else base_env)
+    for var in _GIT_HOOK_ENV_VARS:
+        env.pop(var, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_LFS_SKIP_SMUDGE"] = "1"
     env["GCM_INTERACTIVE"] = "never"

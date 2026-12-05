@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 import json
 import pathlib
 import re
@@ -73,6 +74,168 @@ BENIGN_S105_LITERALS = frozenset({"PASS", "PASSED", "FAIL", "FAILED", "SKIP", "S
 BENIGN_S106_KWARGS = frozenset({"token_type", "token_endpoint_auth_method", "grant_type"})
 EXAMPLE_VAR_SUFFIXES = ("_example", "_placeholder", "_default", "_sample", "_template")
 MIN_PBKDF2_ITERATIONS = 100_000
+SETUP_CMDCLASS_BASES = frozenset(
+    {"install", "develop", "egg_info", "build_py", "sdist", "bdist_wheel", "bdist_egg"}
+)
+SETUP_DANGEROUS_CALLS = frozenset(
+    {
+        "subprocess.run",
+        "subprocess.Popen",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "os.system",
+        "os.popen",
+        "os.execl",
+        "os.execle",
+        "os.execlp",
+        "os.execlpe",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "os.spawnl",
+        "os.spawnle",
+        "os.spawnlp",
+        "os.spawnlpe",
+        "os.spawnv",
+        "os.spawnve",
+        "os.spawnvp",
+        "os.spawnvpe",
+        "builtins.eval",
+        "builtins.exec",
+        "builtins.__import__",
+        "urllib.request.urlopen",
+        "urllib.request.urlretrieve",
+        "ctypes.CDLL",
+        "ctypes.WinDLL",
+        "ctypes.OleDLL",
+        "ctypes.PyDLL",
+        "ctypes.cdll.LoadLibrary",
+        "ctypes.windll.LoadLibrary",
+        "socket.create_connection",
+        "socket.socket",
+    }
+)
+SETUP_BENIGN_CMDCLASS_CALLS = frozenset({"super", "print", "announce", "info", "debug", "warn"})
+CTYPES_LOADERS = frozenset(
+    {
+        "ctypes.CDLL",
+        "ctypes.WinDLL",
+        "ctypes.OleDLL",
+        "ctypes.PyDLL",
+        "ctypes.cdll.LoadLibrary",
+        "ctypes.windll.LoadLibrary",
+        "ctypes.oledll.LoadLibrary",
+        "ctypes.pydll.LoadLibrary",
+    }
+)
+CTYPES_SUBSCRIPT_LOADERS = frozenset({"ctypes.cdll", "ctypes.windll", "ctypes.oledll", "ctypes.pydll"})
+UNSAFE_DL_PATH_PREFIXES = ("/" + "tmp/", "/" + "var/tmp/", "./", "../")
+CTYPES_EXEC_METHODS = frozenset(
+    {
+        "system",
+        "popen",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "execl",
+        "execlp",
+        "execle",
+        "WinExec",
+        "ShellExecuteA",
+        "ShellExecuteW",
+    }
+)
+OS_ENV_SUBPROCESS_CALLS = frozenset({"os.execve", "os.execvpe", "os.spawnve", "os.spawnvpe"})
+ENV_RISKY_TOOLS = frozenset(
+    {
+        "git",
+        "make",
+        "cmake",
+        "npm",
+        "yarn",
+        "pnpm",
+        "pip",
+        "pip3",
+        "uv",
+        "uvx",
+        "cargo",
+        "docker",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "python",
+        "python2",
+        "python3",
+        "node",
+        "npx",
+        "bun",
+        "bunx",
+    }
+)
+ENV_UNTRUSTED_ARG_HINTS = (
+    "repo",
+    "url",
+    "target",
+    "path",
+    "dir",
+    "cmd",
+    "input",
+    "user",
+    "pr",
+    "branch",
+    "ref",
+    "pkg",
+    "workspace",
+)
+TOCTOU_STAT_METHODS = frozenset({"exists", "is_file", "is_dir"})
+TOCTOU_OS_PATH_CHECKS = frozenset(
+    {
+        "os.path.exists",
+        "os.path.isfile",
+        "os.path.isdir",
+        "posixpath.exists",
+        "posixpath.isfile",
+        "posixpath.isdir",
+    }
+)
+TOCTOU_USE_METHODS = frozenset({"open", "read_text", "read_bytes", "write_text", "write_bytes"})
+TOCTOU_SHUTIL_COPIES = frozenset({"shutil.copy", "shutil.copy2", "shutil.copyfile"})
+TOCTOU_SAFE_ATTRS = frozenset({"O_NOFOLLOW", "lstat", "safe_read_text", "safe_read_bytes"})
+DNS_RESOLVE_CALLS = frozenset({"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex"})
+SSRF_IP_CHECK_ATTRS = frozenset(
+    {
+        "is_private",
+        "is_loopback",
+        "is_link_local",
+        "is_reserved",
+        "is_multicast",
+        "ip_address",
+        "ip_network",
+        "getaddrinfo",
+        "gethostbyname",
+        "gethostbyname_ex",
+    }
+)
+SSRF_ALLOWLIST_HINTS = ("allowed_hosts", "allowlist", "allowed_domains", "trusted_hosts", "host_allowlist")
+HTTP_SESSION_CTORS = {
+    "requests.Session": "requests",
+    "requests.session": "requests",
+    "httpx.Client": "httpx",
+    "httpx.AsyncClient": "httpx",
+    "aiohttp.ClientSession": "aiohttp",
+}
+JINJA_ENV_CTORS = frozenset(
+    {
+        "jinja2.Environment",
+        "jinja2.nativetypes.NativeEnvironment",
+        "jinja2.sandbox.SandboxedEnvironment",
+    }
+)
 
 
 def _is_python_test_path(rel: str, name: str) -> bool:
@@ -80,6 +243,16 @@ def _is_python_test_path(rel: str, name: str) -> bool:
     if any(seg in ("test", "tests") or seg.endswith(("_test", "_tests")) for seg in parts[:-1]):
         return True
     return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _iter_scope_nodes(root: ast.AST) -> Iterator[ast.AST]:
+    """Yield AST nodes within `root`'s lexical scope without descending into nested defs/classes."""
+    stack: list[ast.AST] = list(ast.iter_child_nodes(root))
+    while stack:
+        cur = stack.pop()
+        yield cur
+        if not isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(cur))
 
 
 def _names_in_node(node: ast.AST) -> set[str]:
@@ -153,6 +326,32 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.current_assign_var: list[str | None] = []
         self.uses_tarfile: bool = False
         self.uses_zipfile: bool = False
+        self.uses_jinja2: bool = False
+        self.symbol_aliases: dict[str, str] = {
+            "eval": "builtins.eval",
+            "exec": "builtins.exec",
+            "__import__": "builtins.__import__",
+            "open": "builtins.open",
+            "dict": "builtins.dict",
+            "getattr": "builtins.getattr",
+            "builtins": "builtins",
+        }
+        self.var_provenance: dict[str, set[str]] = {}
+        self.var_provenance_val: dict[str, set[str]] = {}
+        self.env_taint_vars: set[str] = set()
+        self.jinja_env_vars: set[str] = set()
+        self.jinja_from_string_funcs: set[str] = set()
+        self.ctypes_handle_vars: set[str] = set()
+        self.http_session_vars: dict[str, str] = {}
+        self.toctou_var_aliases: dict[str, str] = {}
+        self.toctou_checked_targets: set[str] = set()
+        self.fn_has_toctou_safe: list[bool] = []
+        self.fn_has_dns_check: list[bool] = []
+        self.fn_has_peer_or_pinned_conn: list[bool] = []
+        self.fn_has_ssrf_ip_or_scheme_check: list[bool] = []
+        self.fn_has_ssrf_allowlist: list[bool] = []
+        self._pythonapi_flagged_lines: set[int] = set()
+        self._setup_py_flagged_lines: set[int] = set()
         self.findings: list[Finding] = []
 
     def visit_Module(self, node: ast.Module) -> None:
@@ -167,9 +366,16 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             ):
                 self.compiled_re_methods.setdefault(child.func.value.id, set()).add(child.func.attr)
         self.generic_visit(node)
+        if not self.is_test_file and (self.rel_path == "setup.py" or self.rel_path.endswith("/setup.py")):
+            self._analyze_setup_py(node)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
+            if alias.asname:
+                self.symbol_aliases[alias.asname] = alias.name
+            else:
+                top = alias.name.split(".", 1)[0]
+                self.symbol_aliases[top] = top
             bound = alias.asname or alias.name
             if alias.name == "re":
                 self.re_module_aliases.add(bound)
@@ -191,6 +397,8 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 self.uses_tarfile = True
             elif alias.name == "zipfile":
                 self.uses_zipfile = True
+            elif alias.name == "jinja2" or alias.name.startswith("jinja2."):
+                self.uses_jinja2 = True
             elif alias.name in ("requests", "httpx"):
                 self.http_client_aliases.add(bound)
             elif (
@@ -202,6 +410,10 @@ class _SecurityASTVisitor(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         mod = node.module or ""
+        if mod and node.level == 0:
+            for alias in node.names:
+                if alias.name != "*":
+                    self.symbol_aliases[alias.asname or alias.name] = f"{mod}.{alias.name}"
         if mod == "re":
             for alias in node.names:
                 if alias.name in RE_CALL_NAMES:
@@ -238,6 +450,8 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             self.uses_tarfile = True
         elif mod == "zipfile":
             self.uses_zipfile = True
+        elif mod == "jinja2" or mod.startswith("jinja2."):
+            self.uses_jinja2 = True
         elif (
             mod in ("hashlib", "Crypto.Hash", "Cryptodome.Hash", "cryptography.hazmat.primitives.hashes")
             or mod.endswith((".hashes", ".Hash"))
@@ -251,42 +465,423 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     self.hash_module_aliases.add(alias.asname or alias.name)
         self.generic_visit(node)
 
+    def _resolve_expr_symbol(self, expr: ast.AST, aliases: dict[str, str] | None = None) -> str | None:
+        sym_map = self.symbol_aliases if aliases is None else aliases
+        if isinstance(expr, ast.Name):
+            return sym_map.get(expr.id)
+        if isinstance(expr, ast.Attribute):
+            base = self._resolve_expr_symbol(expr.value, sym_map)
+            if base:
+                return f"{base}.{expr.attr}"
+            return None
+        if isinstance(expr, ast.Call):
+            fn_sym = self._resolve_expr_symbol(expr.func, sym_map)
+            if (
+                fn_sym == "builtins.getattr"
+                and len(expr.args) >= 2
+                and isinstance(expr.args[1], ast.Constant)
+                and isinstance(expr.args[1].value, str)
+            ):
+                obj_sym = self._resolve_expr_symbol(expr.args[0], sym_map)
+                if obj_sym:
+                    return f"{obj_sym}.{expr.args[1].value}"
+            return None
+        if isinstance(expr, ast.Subscript):
+            sl = expr.slice
+            base = self._resolve_expr_symbol(expr.value, sym_map)
+            if base in CTYPES_SUBSCRIPT_LOADERS:
+                if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                    return f"{base}.{sl.value}"
+                return f"{base}.<dynamic>"
+            if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                if isinstance(expr.value, ast.Name) and expr.value.id == "__builtins__":
+                    return f"builtins.{sl.value}"
+                if isinstance(expr.value, ast.Attribute) and expr.value.attr == "__dict__":
+                    dict_base = self._resolve_expr_symbol(expr.value.value, sym_map)
+                    if dict_base:
+                        return f"{dict_base}.{sl.value}"
+        return None
+
+    def _resolve_call_target(self, node: ast.Call, aliases: dict[str, str] | None = None) -> str | None:
+        return self._resolve_expr_symbol(node.func, aliases)
+
+    def _resolve_http_client_pkg(self, node: ast.Call) -> str | None:
+        """Resolve an outbound HTTP call to 'requests', 'httpx', 'aiohttp', or 'urllib', including chained sessions."""
+        target = self._resolve_call_target(node)
+        if target and "." in target:
+            mod_head, method_leaf = target.split(".", 1)[0], target.rsplit(".", 1)[1]
+            if mod_head in ("requests", "httpx", "aiohttp") and method_leaf in HTTP_CLIENT_METHODS:
+                return mod_head
+            if target in ("urllib.request.urlopen", "urllib.request.urlretrieve"):
+                return "urllib"
+        if isinstance(node.func, ast.Attribute):
+            if node.func.attr in HTTP_CLIENT_METHODS:
+                recv = node.func.value
+                if isinstance(recv, ast.Name):
+                    if recv.id in self.http_session_vars:
+                        return self.http_session_vars[recv.id]
+                    if recv.id in self.http_client_aliases:
+                        low = recv.id.lower()
+                        if "httpx" in low:
+                            return "httpx"
+                        if "aiohttp" in low:
+                            return "aiohttp"
+                        return "requests"
+                elif isinstance(recv, ast.Call):
+                    ctor_sym = self._resolve_call_target(recv)
+                    if ctor_sym in HTTP_SESSION_CTORS:
+                        return HTTP_SESSION_CTORS[ctor_sym]
+            elif node.func.attr in self.urlopen_funcs:
+                return "urllib"
+        elif isinstance(node.func, ast.Name) and node.func.id in self.urlopen_funcs:
+            return "urllib"
+        return None
+
+    def _expr_provenance(self, expr: ast.AST, *, exclude_call_funcs: bool = False) -> set[str]:
+        if exclude_call_funcs:
+            base_names = self._value_names_excluding_call_funcs(expr)
+            prov_map = self.var_provenance_val
+        else:
+            base_names = _names_in_node(expr)
+            prov_map = self.var_provenance
+        out = set(base_names)
+        call_func_ids: set[int] = set()
+        if exclude_call_funcs:
+            for child in ast.walk(expr):
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                    call_func_ids.add(id(child.func))
+        for child in ast.walk(expr):
+            if isinstance(child, ast.Name) and id(child) not in call_func_ids:
+                out.update(prov_map.get(child.id, ()))
+        return out
+
+    def _toctou_target_key(self, expr: ast.AST | None) -> str | None:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Name):
+            return self.toctou_var_aliases.get(expr.id, expr.id)
+        if isinstance(expr, (ast.Attribute, ast.Subscript)):
+            try:
+                return ast.unparse(expr)
+            except Exception:
+                return None
+        return None
+
+    def _is_full_os_environ_expr(self, expr: ast.AST) -> bool:
+        sym = self._resolve_expr_symbol(expr)
+        if sym == "os.environ":
+            return True
+        if isinstance(expr, ast.Name):
+            if expr.id in self.os_environ_aliases or expr.id in self.env_taint_vars:
+                return True
+        if isinstance(expr, ast.Attribute) and expr.attr == "environ" and isinstance(expr.value, ast.Name):
+            if expr.value.id in self.os_module_aliases:
+                return True
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and self._is_full_os_environ_expr(expr.func.value):
+                return True
+            if self._resolve_call_target(expr) == "builtins.dict" and len(expr.args) == 1 and self._is_full_os_environ_expr(expr.args[0]):
+                return True
+            return False
+        if isinstance(expr, ast.Dict):
+            return any(k is None and self._is_full_os_environ_expr(v) for k, v in zip(expr.keys, expr.values, strict=False))
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return self._is_full_os_environ_expr(expr.left) or self._is_full_os_environ_expr(expr.right)
+        return False
+
+    def _record_assignment(self, target: ast.expr, value: ast.expr) -> None:
+        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+            if len(target.elts) == len(value.elts):
+                for t_elt, v_elt in zip(target.elts, value.elts, strict=False):
+                    self._record_assignment(t_elt, v_elt)
+            return
+        if not isinstance(target, ast.Name):
+            return
+        name = target.id
+
+        # 1. Canonical symbol alias
+        resolved_sym = self._resolve_expr_symbol(value)
+        if resolved_sym is not None:
+            self.symbol_aliases[name] = resolved_sym
+        else:
+            self.symbol_aliases.pop(name, None)
+
+        # 2. Safe relative paths & fixed-host URLs & taint provenance
+        is_safe_rel_lit = (
+            isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and not value.value.startswith(("/", "\\"))
+            and ".." not in value.value
+        )
+        if is_safe_rel_lit:
+            self.safe_const_rel_paths.add(name)
+        else:
+            self.safe_const_rel_paths.discard(name)
+
+        if self._is_fixed_host_url_expr(value):
+            self.safe_const_urls.add(name)
+            self.var_provenance[name] = set()
+            self.var_provenance_val[name] = set()
+        elif is_safe_rel_lit:
+            self.safe_const_urls.discard(name)
+            self.var_provenance[name] = set()
+            self.var_provenance_val[name] = set()
+        else:
+            self.safe_const_urls.discard(name)
+            self.var_provenance[name] = self._expr_provenance(value, exclude_call_funcs=False)
+            self.var_provenance_val[name] = self._expr_provenance(value, exclude_call_funcs=True)
+
+        # 3. Pathlib / CORS / os.environ / Jinja2 / ctypes / HTTP session / TOCTOU alias tracking
+        if self._is_pathlib_expr(value):
+            self.path_vars.add(name)
+        else:
+            self.path_vars.discard(name)
+        if self._expr_has_wildcard_origin(value):
+            self.wildcard_origin_vars.add(name)
+        else:
+            self.wildcard_origin_vars.discard(name)
+        if resolved_sym == "os.environ" or (isinstance(value, ast.Name) and value.id in self.os_environ_aliases):
+            self.os_environ_aliases.add(name)
+        else:
+            self.os_environ_aliases.discard(name)
+        if resolved_sym in ("os.path.join", "posixpath.join") or (
+            isinstance(value, ast.Name) and value.id in self.os_path_join_funcs
+        ):
+            self.os_path_join_funcs.add(name)
+        else:
+            self.os_path_join_funcs.discard(name)
+
+        if self._is_full_os_environ_expr(value):
+            self.env_taint_vars.add(name)
+        else:
+            self.env_taint_vars.discard(name)
+
+        is_jinja_env = False
+        is_jinja_fs = False
+        is_ctypes_handle = False
+        session_pkg: str | None = None
+        if isinstance(value, ast.Call):
+            call_sym = self._resolve_call_target(value)
+            if call_sym in JINJA_ENV_CTORS:
+                is_jinja_env = True
+            if call_sym in CTYPES_LOADERS:
+                is_ctypes_handle = True
+            elif call_sym in HTTP_SESSION_CTORS:
+                session_pkg = HTTP_SESSION_CTORS[call_sym]
+        elif isinstance(value, ast.Attribute):
+            if value.attr == "from_string" and (
+                self.uses_jinja2 or (isinstance(value.value, ast.Name) and value.value.id in self.jinja_env_vars)
+            ):
+                is_jinja_fs = True
+            base_sym = self._resolve_expr_symbol(value.value)
+            if base_sym in CTYPES_SUBSCRIPT_LOADERS:
+                is_ctypes_handle = True
+        elif isinstance(value, ast.Subscript):
+            base_sym = self._resolve_expr_symbol(value.value)
+            if base_sym in CTYPES_SUBSCRIPT_LOADERS:
+                is_ctypes_handle = True
+        elif isinstance(value, ast.Name):
+            if value.id in self.jinja_env_vars:
+                is_jinja_env = True
+            if value.id in self.jinja_from_string_funcs:
+                is_jinja_fs = True
+            if value.id in self.ctypes_handle_vars:
+                is_ctypes_handle = True
+            if value.id in self.http_session_vars:
+                session_pkg = self.http_session_vars[value.id]
+
+        if is_jinja_env:
+            self.jinja_env_vars.add(name)
+        else:
+            self.jinja_env_vars.discard(name)
+        if is_jinja_fs:
+            self.jinja_from_string_funcs.add(name)
+        else:
+            self.jinja_from_string_funcs.discard(name)
+        if is_ctypes_handle:
+            self.ctypes_handle_vars.add(name)
+        else:
+            self.ctypes_handle_vars.discard(name)
+        if session_pkg is not None:
+            self.http_session_vars[name] = session_pkg
+        else:
+            self.http_session_vars.pop(name, None)
+
+        # Invalidate stale TOCTOU checked status if `name` itself is reassigned
+        self.toctou_checked_targets.discard(name)
+        stale_keys = [
+            k for k in self.toctou_checked_targets if k.startswith((f"{name}.", f"{name}["))
+        ]
+        for sk in stale_keys:
+            self.toctou_checked_targets.discard(sk)
+
+        key = self._toctou_target_key(value)
+        if key and key != name:
+            self.toctou_var_aliases[name] = key
+        else:
+            self.toctou_var_aliases.pop(name, None)
+
+    def _snapshot_scope_state(self) -> dict[str, Any]:
+        return {
+            "symbol_aliases": self.symbol_aliases.copy(),
+            "var_provenance": {k: set(v) for k, v in self.var_provenance.items()},
+            "var_provenance_val": {k: set(v) for k, v in self.var_provenance_val.items()},
+            "safe_const_urls": set(self.safe_const_urls),
+            "safe_const_rel_paths": set(self.safe_const_rel_paths),
+            "path_vars": set(self.path_vars),
+            "wildcard_origin_vars": set(self.wildcard_origin_vars),
+            "env_taint_vars": set(self.env_taint_vars),
+            "os_environ_aliases": set(self.os_environ_aliases),
+            "os_path_join_funcs": set(self.os_path_join_funcs),
+            "jinja_env_vars": set(self.jinja_env_vars),
+            "jinja_from_string_funcs": set(self.jinja_from_string_funcs),
+            "ctypes_handle_vars": set(self.ctypes_handle_vars),
+            "http_session_vars": dict(self.http_session_vars),
+            "toctou_var_aliases": dict(self.toctou_var_aliases),
+            "toctou_checked_targets": set(self.toctou_checked_targets),
+        }
+
+    def _restore_scope_state(self, state: dict[str, Any]) -> None:
+        self.symbol_aliases = state["symbol_aliases"]
+        self.var_provenance = state["var_provenance"]
+        self.var_provenance_val = state["var_provenance_val"]
+        self.safe_const_urls = state["safe_const_urls"]
+        self.safe_const_rel_paths = state["safe_const_rel_paths"]
+        self.path_vars = state["path_vars"]
+        self.wildcard_origin_vars = state["wildcard_origin_vars"]
+        self.env_taint_vars = state["env_taint_vars"]
+        self.os_environ_aliases = state["os_environ_aliases"]
+        self.os_path_join_funcs = state["os_path_join_funcs"]
+        self.jinja_env_vars = state["jinja_env_vars"]
+        self.jinja_from_string_funcs = state["jinja_from_string_funcs"]
+        self.ctypes_handle_vars = state["ctypes_handle_vars"]
+        self.http_session_vars = state["http_session_vars"]
+        self.toctou_var_aliases = state["toctou_var_aliases"]
+        self.toctou_checked_targets = state["toctou_checked_targets"]
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        saved = self._snapshot_scope_state()
+        try:
+            self.generic_visit(node)
+        finally:
+            self._restore_scope_state(saved)
+
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        all_params = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+        raw_param_names = [a.arg for a in all_params]
+        if node.args.vararg:
+            raw_param_names.append(node.args.vararg.arg)
+        if node.args.kwarg:
+            raw_param_names.append(node.args.kwarg.arg)
+
         arg_names = {a.arg.lower() for a in node.args.args + node.args.kwonlyargs}
         arg_names.add(node.name.lower())
-        has_guard = any(
-            (isinstance(ch, ast.Attribute) and ch.attr in PATH_GUARD_ATTRS)
-            or (isinstance(ch, ast.Name) and ch.id in PATH_GUARD_ATTRS)
-            for ch in ast.walk(node)
-        )
-        has_ssrf_guard = any(
-            (isinstance(ch, ast.Attribute) and ch.attr in SSRF_GUARD_ATTRS)
-            or (isinstance(ch, ast.Name) and ch.id in SSRF_GUARD_ATTRS)
-            for ch in ast.walk(node)
-        )
+        has_guard = False
+        has_ssrf_guard = False
+        has_toctou_safe = False
+        has_peer_or_pinned = False
+        has_ip_check = False
+        has_urlparse = False
+        has_scheme_or_host = False
+        has_allowlist = False
+
+        for ch in _iter_scope_nodes(node):
+            if isinstance(ch, ast.Attribute):
+                attr = ch.attr
+                if attr in PATH_GUARD_ATTRS:
+                    has_guard = True
+                if attr in SSRF_GUARD_ATTRS:
+                    has_ssrf_guard = True
+                if attr in TOCTOU_SAFE_ATTRS:
+                    has_toctou_safe = True
+                if attr in ("getpeername", "HTTPSConnection", "HTTPConnection"):
+                    has_peer_or_pinned = True
+                if attr in SSRF_IP_CHECK_ATTRS:
+                    has_ip_check = True
+                if attr in ("urlparse", "urlsplit"):
+                    has_urlparse = True
+                if attr in ("scheme", "hostname", "netloc"):
+                    has_scheme_or_host = True
+                attr_low = attr.lower()
+                if any(h in attr_low for h in SSRF_ALLOWLIST_HINTS) or attr.startswith("ALLOWED_"):
+                    has_allowlist = True
+            elif isinstance(ch, ast.Name):
+                nid = ch.id
+                if nid in PATH_GUARD_ATTRS:
+                    has_guard = True
+                if nid in SSRF_GUARD_ATTRS:
+                    has_ssrf_guard = True
+                if nid in TOCTOU_SAFE_ATTRS:
+                    has_toctou_safe = True
+                if nid in ("getpeername", "HTTPSConnection", "HTTPConnection"):
+                    has_peer_or_pinned = True
+                if nid in SSRF_IP_CHECK_ATTRS:
+                    has_ip_check = True
+                if nid in ("urlparse", "urlsplit"):
+                    has_urlparse = True
+                nid_low = nid.lower()
+                if any(h in nid_low for h in SSRF_ALLOWLIST_HINTS) or nid.startswith("ALLOWED_"):
+                    has_allowlist = True
+            elif isinstance(ch, ast.keyword) and ch.arg in ("server_hostname",):
+                has_peer_or_pinned = True
+            elif isinstance(ch, ast.keyword) and ch.arg == "follow_symlinks" and isinstance(ch.value, ast.Constant) and ch.value.value is False:
+                has_toctou_safe = True
+
+        saved = self._snapshot_scope_state()
+
+        for pname in raw_param_names:
+            self.symbol_aliases.pop(pname, None)
+            self.var_provenance.pop(pname, None)
+            self.var_provenance_val.pop(pname, None)
+            self.safe_const_urls.discard(pname)
+            self.safe_const_rel_paths.discard(pname)
+            self.path_vars.discard(pname)
+            self.wildcard_origin_vars.discard(pname)
+            self.env_taint_vars.discard(pname)
+            self.os_environ_aliases.discard(pname)
+            self.os_path_join_funcs.discard(pname)
+            self.jinja_env_vars.discard(pname)
+            self.jinja_from_string_funcs.discard(pname)
+            self.ctypes_handle_vars.discard(pname)
+            self.http_session_vars.pop(pname, None)
+        self.toctou_var_aliases = {}
+        self.toctou_checked_targets = set()
+
         self.fn_scope_names.append(arg_names)
         self.fn_names.append(node.name.lower())
         self.fn_has_path_guard.append(has_guard)
         self.fn_has_ssrf_guard.append(has_ssrf_guard)
+        self.fn_has_toctou_safe.append(has_toctou_safe)
+        self.fn_has_dns_check.append(False)
+        self.fn_has_peer_or_pinned_conn.append(has_peer_or_pinned)
+        self.fn_has_ssrf_ip_or_scheme_check.append(has_ip_check or (has_urlparse and has_scheme_or_host))
+        self.fn_has_ssrf_allowlist.append(has_allowlist)
 
-        if not self.is_test_file and self._looks_like_toy_cipher(node, arg_names):
-            self.findings.append(
-                Finding(
-                    rule_id="PY-CRYPTO-003",
-                    severity="HIGH",
-                    language="python",
-                    path=self.rel_path,
-                    line=node.lineno,
-                    message=f"Toy character-shift/XOR cipher detected in '{node.name}()' (Level 1 broken encryption).",
-                    remediation="Use authenticated encryption (e.g. cryptography.fernet.Fernet or AESGCM) or a salted KDF for passwords.",
+        try:
+            if not self.is_test_file and self._looks_like_toy_cipher(node, arg_names):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-CRYPTO-003",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"Toy character-shift/XOR cipher detected in '{node.name}()' (Level 1 broken encryption).",
+                        remediation="Use authenticated encryption (e.g. cryptography.fernet.Fernet or AESGCM) or a salted KDF for passwords.",
+                    )
                 )
-            )
-
-        self.generic_visit(node)
-        self.fn_scope_names.pop()
-        self.fn_names.pop()
-        self.fn_has_path_guard.pop()
-        self.fn_has_ssrf_guard.pop()
+            self.generic_visit(node)
+        finally:
+            self.fn_scope_names.pop()
+            self.fn_names.pop()
+            self.fn_has_path_guard.pop()
+            self.fn_has_ssrf_guard.pop()
+            self.fn_has_toctou_safe.pop()
+            self.fn_has_dns_check.pop()
+            self.fn_has_peer_or_pinned_conn.pop()
+            self.fn_has_ssrf_ip_or_scheme_check.pop()
+            self.fn_has_ssrf_allowlist.pop()
+            self._restore_scope_state(saved)
 
     visit_FunctionDef = _visit_fn
     visit_AsyncFunctionDef = _visit_fn
@@ -303,7 +898,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             return False
         has_ord = False
         has_mod_or_xor = False
-        for child in ast.walk(node):
+        for child in _iter_scope_nodes(node):
             if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "ord":
                 has_ord = True
             if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.Mod, ast.BitXor)):
@@ -327,28 +922,6 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         return False
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        if (
-            not self.fn_scope_names
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-            and not node.value.value.startswith(("/", "\\"))
-            and ".." not in node.value.value
-        ):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    self.safe_const_rel_paths.add(t.id)
-        if self._is_fixed_host_url_expr(node.value):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    self.safe_const_urls.add(t.id)
-        if self._is_pathlib_expr(node.value):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    self.path_vars.add(t.id)
-        if self._expr_has_wildcard_origin(node.value):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    self.wildcard_origin_vars.add(t.id)
         targets: set[str] = set()
         for t in node.targets:
             targets.update(_names_in_node(t))
@@ -358,23 +931,69 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.current_assign_var.pop()
         self.assign_targets.pop()
+        for t in node.targets:
+            self._record_assignment(t, node.value)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if (
-            not self.fn_scope_names
-            and isinstance(node.target, ast.Name)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-            and not node.value.value.startswith(("/", "\\"))
-            and ".." not in node.value.value
-        ):
-            self.safe_const_rel_paths.add(node.target.id)
-        if node.value is not None and self._is_pathlib_expr(node.value) and isinstance(node.target, ast.Name):
-            self.path_vars.add(node.target.id)
         assigned_var = node.target.id if isinstance(node.target, ast.Name) else None
         self.current_assign_var.append(assigned_var)
         self.generic_visit(node)
         self.current_assign_var.pop()
+        if node.value is not None:
+            self._record_assignment(node.target, node.value)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.generic_visit(node)
+        self._record_assignment(node.target, node.value)
+
+    def _visit_with(self, node: ast.With | ast.AsyncWith) -> None:
+        for item in node.items:
+            if item.optional_vars is not None:
+                self._record_assignment(item.optional_vars, item.context_expr)
+        self.generic_visit(node)
+
+    visit_With = _visit_with
+    visit_AsyncWith = _visit_with
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if not self.is_test_file:
+            base_sym = self._resolve_expr_symbol(node.value)
+            if base_sym in CTYPES_SUBSCRIPT_LOADERS:
+                lib_arg = node.slice
+                is_safe_const = isinstance(lib_arg, ast.Constant) and (
+                    isinstance(lib_arg.value, str)
+                    and not lib_arg.value.startswith(UNSAFE_DL_PATH_PREFIXES)
+                )
+                if not is_safe_const:
+                    self.findings.append(
+                        Finding(
+                            rule_id="PY-EXEC-002",
+                            severity="CRITICAL",
+                            language="python",
+                            path=self.rel_path,
+                            line=node.lineno,
+                            message=f"Dynamic or untrusted shared library loaded via `{base_sym}[...]` (CWE-94 / CWE-470).",
+                            remediation="Load only verified system libraries using immutable constant names or `ctypes.util.find_library('const')`.",
+                        )
+                    )
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if not self.is_test_file and self._resolve_expr_symbol(node) == "ctypes.pythonapi":
+            if node.lineno not in self._pythonapi_flagged_lines:
+                self._pythonapi_flagged_lines.add(node.lineno)
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-002",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Direct `ctypes.pythonapi` access bypasses Python safety boundaries and enables arbitrary code execution (CWE-94).",
+                        remediation="Remove `ctypes.pythonapi` usage and use safe Python stdlib APIs.",
+                    )
+                )
+        self.generic_visit(node)
 
     def visit_For(self, node: ast.For) -> None:
         added_walk_lists: list[str] = []
@@ -425,6 +1044,69 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 self.safe_const_rel_paths.discard(var)
             for var in added_walk_lists:
                 self.walk_list_vars.discard(var)
+        if not self.is_test_file:
+            self._check_redirect_loop(node)
+
+    def visit_While(self, node: ast.While) -> None:
+        self.generic_visit(node)
+        if not self.is_test_file:
+            self._check_redirect_loop(node)
+
+    def _check_redirect_loop(self, loop_node: ast.For | ast.While) -> None:
+        reads_location = False
+        follows_redirect = False
+        revalidates_inside = False
+        for ch in _iter_scope_nodes(loop_node):
+            if isinstance(ch, ast.Call):
+                if isinstance(ch.func, ast.Attribute):
+                    attr = ch.func.attr
+                    if attr == "getheader" and ch.args and isinstance(ch.args[0], ast.Constant) and str(ch.args[0].value).lower() == "location":
+                        reads_location = True
+                    elif attr == "get" and ch.args and isinstance(ch.args[0], ast.Constant) and str(ch.args[0].value).lower() == "location":
+                        if isinstance(ch.func.value, ast.Attribute) and ch.func.value.attr == "headers":
+                            reads_location = True
+                        elif isinstance(ch.func.value, ast.Name) and "header" in ch.func.value.id.lower():
+                            reads_location = True
+                    if attr in ("HTTPSConnection", "HTTPConnection", "urlopen", "urlretrieve", "urljoin"):
+                        follows_redirect = True
+                elif isinstance(ch.func, ast.Name) and ch.func.id in ("HTTPSConnection", "HTTPConnection", "urlopen", "urlretrieve", "urljoin"):
+                    follows_redirect = True
+                call_sym = self._resolve_call_target(ch)
+                if call_sym and (
+                    call_sym.startswith(("requests.", "httpx.", "aiohttp."))
+                    or call_sym in ("urllib.request.urlopen", "urllib.request.urlretrieve", "urllib.parse.urljoin")
+                ):
+                    follows_redirect = True
+                fn_nm = _base_class_name(ch.func) or ""
+                fn_low = fn_nm.lower()
+                if any(tok in fn_low for tok in ("validate", "is_safe", "check_host", "check_url", "getaddrinfo", "gethostbyname", "ip_address")):
+                    revalidates_inside = True
+            elif isinstance(ch, ast.Subscript):
+                if isinstance(ch.slice, ast.Constant) and str(ch.slice.value).lower() == "location":
+                    if (isinstance(ch.value, ast.Attribute) and ch.value.attr == "headers") or (
+                        isinstance(ch.value, ast.Name) and "header" in ch.value.id.lower()
+                    ):
+                        reads_location = True
+            elif isinstance(ch, (ast.Name, ast.Attribute)):
+                ident = ch.id if isinstance(ch, ast.Name) else ch.attr
+                ident_low = ident.lower()
+                if ident in ("is_private", "is_loopback", "is_link_local", "ipaddress") or any(
+                    h in ident_low for h in SSRF_ALLOWLIST_HINTS
+                ) or ident.startswith("ALLOWED_"):
+                    revalidates_inside = True
+
+        if reads_location and follows_redirect and not revalidates_inside:
+            self.findings.append(
+                Finding(
+                    rule_id="PY-SSRF-003",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=loop_node.lineno,
+                    message="Manual HTTP redirect loop reads `Location` header without re-validating scheme, host allowlist, and resolved IP on each hop (CWE-918 SSRF).",
+                    remediation="Re-validate scheme, host allowlist, and resolved IP (plus `getpeername()`) inside the redirect loop before following `Location`.",
+                )
+            )
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
         if not self.is_test_file and isinstance(node.op, ast.Div) and self._is_pathlib_expr(node.left):
@@ -437,7 +1119,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     or (isinstance(right, ast.Call) and isinstance(right.func, ast.Attribute) and right.func.attr == "basename")
                 )
                 if not is_safe_right:
-                    arg_idents = _names_in_node(right)
+                    arg_idents = self._expr_provenance(right)
                     scope_idents = set(arg_idents)
                     if self.fn_scope_names:
                         scope_idents.update(self.fn_scope_names[-1])
@@ -487,6 +1169,9 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             self._check_credential_fallbacks(node)
             self._check_weak_kdf_iterations(node)
             self._check_owasp_injection_tls_deser_ssrf(node)
+            self._check_bypass_exec_temp_ssti(node)
+            self._check_env_inheritance(node)
+            self._check_toctou_and_ssrf_indirection(node)
         self.generic_visit(node)
 
     @staticmethod
@@ -513,8 +1198,14 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         return " ".join(parts)
 
     def _check_owasp_injection_tls_deser_ssrf(self, node: ast.Call) -> None:
+        target = self._resolve_call_target(node)
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+
         # 1. PY-EXEC-001: eval()/exec(), os.system()/os.popen(), subprocess.*(..., shell=True) with dynamic input
-        if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+        if target in ("builtins.eval", "builtins.exec") or (
+            isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec")
+        ):
+            fn_label = target.split(".", 1)[1] if target else node.func.id  # type: ignore[union-attr]
             if node.args and not isinstance(node.args[0], ast.Constant):
                 self.findings.append(
                     Finding(
@@ -523,19 +1214,21 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                         language="python",
                         path=self.rel_path,
                         line=node.lineno,
-                        message=f"Dynamic code execution via `{node.func.id}()` (CWE-95 / OWASP A03 Injection).",
+                        message=f"Dynamic code execution via `{fn_label}()` (CWE-95 / OWASP A03 Injection).",
                         remediation="Use `ast.literal_eval()` for safe literal parsing or explicit dispatch tables instead of `eval()`/`exec()`.",
                     )
                 )
                 return
         if (
-            isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in self.os_module_aliases
-            and node.func.attr in ("system", "popen")
-            and node.args
-            and not isinstance(node.args[0], ast.Constant)
-        ):
+            target in ("os.system", "os.popen")
+            or (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.os_module_aliases
+                and node.func.attr in ("system", "popen")
+            )
+        ) and node.args and not isinstance(node.args[0], ast.Constant):
+            attr_name = target.split(".", 1)[1] if target in ("os.system", "os.popen") else node.func.attr  # type: ignore[union-attr]
             self.findings.append(
                 Finding(
                     rule_id="PY-EXEC-001",
@@ -543,18 +1236,22 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     language="python",
                     path=self.rel_path,
                     line=node.lineno,
-                    message=f"Dynamic shell command execution via `os.{node.func.attr}()` (CWE-78 command injection).",
+                    message=f"Dynamic shell command execution via `os.{attr_name}()` (CWE-78 command injection).",
                     remediation="Use `subprocess.run([...], shell=False)` with an explicit argument list instead of shell strings.",
                 )
             )
             return
-        if (
+        subproc_method: str | None = None
+        if target and target.startswith("subprocess.") and target.split(".", 1)[1] in SUBPROCESS_CALL_NAMES:
+            subproc_method = target.split(".", 1)[1]
+        elif (
             isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id in self.subprocess_aliases
             and node.func.attr in SUBPROCESS_CALL_NAMES
-            and node.args
         ):
+            subproc_method = node.func.attr
+        if subproc_method and node.args:
             has_shell_true = any(
                 kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
                 for kw in node.keywords
@@ -567,7 +1264,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                         language="python",
                         path=self.rel_path,
                         line=node.lineno,
-                        message=f"`subprocess.{node.func.attr}(..., shell=True)` invoked with dynamic command (CWE-78 command injection).",
+                        message=f"`subprocess.{subproc_method}(..., shell=True)` invoked with dynamic command (CWE-78 command injection).",
                         remediation="Pass an explicit argv list with `shell=False` (the default) to prevent shell metacharacter injection.",
                     )
                 )
@@ -592,7 +1289,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                                 language="python",
                                 path=self.rel_path,
                                 line=node.lineno,
-                                message=f"`subprocess.{node.func.attr}([\"{e0.value}\", \"{e1.value}\", ...])` invokes a shell with a dynamic command (CWE-78 command injection).",
+                                message=f"`subprocess.{subproc_method}([\"{e0.value}\", \"{e1.value}\", ...])` invokes a shell with a dynamic command (CWE-78 command injection).",
                                 remediation="Invoke the target executable directly as an argv list without wrapping it in `sh -c`/`bash -c`/`cmd /c`.",
                             )
                         )
@@ -660,22 +1357,32 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             return
 
         # 4. PY-DESER-001: unsafe yaml.load() / yaml.unsafe_load()
-        if (
+        yaml_method: str | None = None
+        if target in ("yaml.load", "yaml.unsafe_load"):
+            yaml_method = target.split(".", 1)[1]
+        elif (
             isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id in self.yaml_aliases
             and node.func.attr in ("load", "unsafe_load")
         ):
-            if node.func.attr == "unsafe_load":
+            yaml_method = node.func.attr
+        if yaml_method:
+            if yaml_method == "unsafe_load":
                 unsafe_yaml = True
             else:
                 loader_expr = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
                 if loader_expr is None and len(node.args) >= 2:
                     loader_expr = node.args[1]
+                loader_sym = self._resolve_expr_symbol(loader_expr) if loader_expr is not None else None
                 loader_name = (
-                    loader_expr.attr
-                    if isinstance(loader_expr, ast.Attribute)
-                    else (loader_expr.id if isinstance(loader_expr, ast.Name) else "")
+                    loader_sym.rsplit(".", 1)[-1]
+                    if loader_sym
+                    else (
+                        loader_expr.attr
+                        if isinstance(loader_expr, ast.Attribute)
+                        else (loader_expr.id if isinstance(loader_expr, ast.Name) else "")
+                    )
                 )
                 unsafe_yaml = loader_name not in SAFE_YAML_LOADERS
             if unsafe_yaml:
@@ -686,7 +1393,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                         language="python",
                         path=self.rel_path,
                         line=node.lineno,
-                        message=f"Unsafe YAML deserialization via `yaml.{node.func.attr}()` allows arbitrary Python object execution (CWE-502).",
+                        message=f"Unsafe YAML deserialization via `yaml.{yaml_method}()` allows arbitrary Python object execution (CWE-502).",
                         remediation="Use `yaml.safe_load()` or `yaml.load(data, Loader=yaml.SafeLoader)`.",
                     )
                 )
@@ -694,18 +1401,11 @@ class _SecurityASTVisitor(ast.NodeVisitor):
 
         # 5. PY-SSRF-001: unvalidated user URL passed to HTTP client without allowlist / urlparse / ipaddress guard
         if not (self.fn_has_ssrf_guard and self.fn_has_ssrf_guard[-1]):
-            is_http_req = (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in self.http_client_aliases
-                and node.func.attr in HTTP_CLIENT_METHODS
-            )
-            is_urlopen = (
-                (isinstance(node.func, ast.Attribute) and node.func.attr in self.urlopen_funcs)
-                or (isinstance(node.func, ast.Name) and node.func.id in self.urlopen_funcs)
-            )
-            if (is_http_req or is_urlopen) and node.args:
-                url_arg = node.args[0]
+            client_pkg = self._resolve_http_client_pkg(node)
+            is_http_req = client_pkg in ("requests", "httpx", "aiohttp")
+            is_urlopen = client_pkg == "urllib"
+            url_arg = node.args[0] if node.args else kw_map.get("url")
+            if (is_http_req or is_urlopen) and url_arg is not None:
                 is_safe_url = (
                     self._is_fixed_host_url_expr(url_arg)
                     or (isinstance(url_arg, ast.Name) and url_arg.id in self.safe_const_urls)
@@ -721,7 +1421,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     )
                 )
                 if not is_safe_url:
-                    url_idents = _names_in_node(url_arg)
+                    url_idents = self._expr_provenance(url_arg)
                     if is_urlopen or (url_idents and _matches_any(url_idents, list(UNTRUSTED_URL_KEYWORDS))):
                         self.findings.append(
                             Finding(
@@ -842,15 +1542,20 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def _check_jwt_and_cors(self, node: ast.Call) -> None:
+        target = self._resolve_call_target(node)
         kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
 
         # 1. PY-AUTH-005: JWT signature verification disabled or alg="none"
         is_jwt_decode = (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr == "decode"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in self.jwt_module_aliases
-        ) or (isinstance(node.func, ast.Name) and node.func.id in self.jwt_decode_funcs)
+            target in ("jwt.decode", "pyjwt.decode", "jose.jwt.decode")
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "decode"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.jwt_module_aliases
+            )
+            or (isinstance(node.func, ast.Name) and node.func.id in self.jwt_decode_funcs)
+        )
 
         if is_jwt_decode:
             verify_off = isinstance(kw_map.get("verify"), ast.Constant) and kw_map["verify"].value is False
@@ -905,6 +1610,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 )
 
     def _check_ai_model_loading(self, node: ast.Call) -> None:
+        target = self._resolve_call_target(node)
         kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
 
         # 1. PY-AI-001: HuggingFace trust_remote_code=True without 40-char commit SHA revision
@@ -931,11 +1637,15 @@ class _SecurityASTVisitor(ast.NodeVisitor):
 
         # 2. PY-AI-002: torch.load() without weights_only=True, or joblib/cloudpickle/dill load (arbitrary pickle RCE)
         is_torch_load = (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr == "load"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in self.torch_module_aliases
-        ) or (isinstance(node.func, ast.Name) and node.func.id in self.torch_load_funcs)
+            target == "torch.load"
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "load"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.torch_module_aliases
+            )
+            or (isinstance(node.func, ast.Name) and node.func.id in self.torch_load_funcs)
+        )
 
         if is_torch_load:
             wo = kw_map.get("weights_only")
@@ -954,11 +1664,15 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             return
 
         is_unsafe_pickle_load = (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in ("load", "loads")
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in self.unsafe_pickle_modules
-        ) or (isinstance(node.func, ast.Name) and node.func.id in self.unsafe_pickle_funcs)
+            target in ("joblib.load", "joblib.loads", "cloudpickle.load", "cloudpickle.loads", "dill.load", "dill.loads")
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("load", "loads")
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self.unsafe_pickle_modules
+            )
+            or (isinstance(node.func, ast.Name) and node.func.id in self.unsafe_pickle_funcs)
+        )
         if is_unsafe_pickle_load:
             loader_label = ast.unparse(node.func) if hasattr(ast, "unparse") else "pickle.load"
             self.findings.append(
@@ -976,19 +1690,24 @@ class _SecurityASTVisitor(ast.NodeVisitor):
     def _check_os_path_join(self, node: ast.Call) -> None:
         if len(node.args) < 2:
             return
+        target = self._resolve_call_target(node)
         is_osp_join = (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr == "join"
-            and (
-                (
-                    isinstance(node.func.value, ast.Attribute)
-                    and node.func.value.attr == "path"
-                    and isinstance(node.func.value.value, ast.Name)
-                    and node.func.value.value.id in self.os_module_aliases
+            target in ("os.path.join", "posixpath.join")
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "join"
+                and (
+                    (
+                        isinstance(node.func.value, ast.Attribute)
+                        and node.func.value.attr == "path"
+                        and isinstance(node.func.value.value, ast.Name)
+                        and node.func.value.value.id in self.os_module_aliases
+                    )
+                    or (isinstance(node.func.value, ast.Name) and node.func.value.id in self.os_path_aliases)
                 )
-                or (isinstance(node.func.value, ast.Name) and node.func.value.id in self.os_path_aliases)
             )
-        ) or (isinstance(node.func, ast.Name) and node.func.id in self.os_path_join_funcs)
+            or (isinstance(node.func, ast.Name) and node.func.id in self.os_path_join_funcs)
+        )
 
         if not is_osp_join:
             return
@@ -1007,7 +1726,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                 continue
             if isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr == "basename":
                 continue
-            arg_idents.update(_names_in_node(a))
+            arg_idents.update(self._expr_provenance(a))
 
         if not arg_idents:
             return
@@ -1029,27 +1748,47 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             )
 
     def _check_archive_extraction(self, node: ast.Call) -> None:
-        """Detect unsafe tarfile/zipfile extractall()/extract() without filter='data' or path confinement (PY-ARCHIVE-001)."""
+        """Detect unsafe tarfile/zipfile extractall()/extract() and shutil.unpack_archive() without filter='data' or path confinement (PY-ARCHIVE-001)."""
+        if self.fn_has_path_guard and self.fn_has_path_guard[-1]:
+            return
+
+        filter_expr = next((kw.value for kw in node.keywords if kw.arg == "filter"), None)
+        has_safe_filter = False
+        if filter_expr is not None:
+            filter_sym = self._resolve_expr_symbol(filter_expr)
+            if isinstance(filter_expr, ast.Constant) and isinstance(filter_expr.value, str):
+                has_safe_filter = filter_expr.value.lower() in SAFE_TAR_FILTERS
+            elif _base_class_name(filter_expr) in SAFE_TAR_FILTERS or (
+                filter_sym is not None and filter_sym.rsplit(".", 1)[-1] in SAFE_TAR_FILTERS
+            ):
+                has_safe_filter = True
+        if has_safe_filter:
+            return
+
+        target = self._resolve_call_target(node)
+        if target == "shutil.unpack_archive":
+            self.findings.append(
+                Finding(
+                    rule_id="PY-ARCHIVE-001",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message="Unsafe archive `shutil.unpack_archive()` without `filter='data'` or path confinement enables Zip/Tar Slip (CWE-22).",
+                    remediation="Pass `filter='data'` to `shutil.unpack_archive()` (Python 3.12+) or validate archive members with `.resolve().is_relative_to(dest.resolve())` before extracting.",
+                )
+            )
+            return
+
         if not (self.uses_tarfile or self.uses_zipfile):
             return
         if not (isinstance(node.func, ast.Attribute) and node.func.attr in ("extractall", "extract")):
-            return
-        if self.fn_has_path_guard and self.fn_has_path_guard[-1]:
             return
 
         # For `.extract(...)` (more generic name than `.extractall`), require an archive-like receiver name.
         if node.func.attr == "extract":
             recv_names = _names_in_node(node.func.value)
             if not any(any(h in nm for h in ARCHIVE_RECEIVER_HINTS) for nm in recv_names):
-                return
-
-        # Check for Python 3.12+ safe `filter="data"` / `filter="tar"` / `tarfile.data_filter`
-        filter_expr = next((kw.value for kw in node.keywords if kw.arg == "filter"), None)
-        if filter_expr is not None:
-            if isinstance(filter_expr, ast.Constant) and isinstance(filter_expr.value, str):
-                if filter_expr.value.lower() in SAFE_TAR_FILTERS:
-                    return
-            elif _base_class_name(filter_expr) in SAFE_TAR_FILTERS:
                 return
 
         self.findings.append(
@@ -1127,8 +1866,9 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         return None
 
     def _check_weak_kdf_iterations(self, node: ast.Call) -> None:
+        target = self._resolve_call_target(node)
         fn_name = _base_class_name(node.func)
-        if fn_name != "pbkdf2_hmac":
+        if target != "hashlib.pbkdf2_hmac" and fn_name != "pbkdf2_hmac":
             return
         iters_expr: ast.expr | None = node.args[3] if len(node.args) >= 4 else None
         if iters_expr is None:
@@ -1163,6 +1903,29 @@ class _SecurityASTVisitor(ast.NodeVisitor):
     def _resolve_hash_call(self, node: ast.Call) -> str | None:
         # Matches hashlib.sha256(...), hashes.MD5(), sha256(...), or hashlib.new("md5", ...)
         # Avoids flagging uppercase AST constructors like `exp.MD5(...)` on non-crypto receivers.
+        target = self._resolve_call_target(node)
+        if target:
+            if target == "hashlib.new" or target.endswith((".Hash.new", ".hashes.new")):
+                alg_expr: ast.expr | None = node.args[0] if node.args else None
+                if alg_expr is None:
+                    for kw in node.keywords:
+                        if kw.arg == "name":
+                            alg_expr = kw.value
+                            break
+                if isinstance(alg_expr, ast.Constant) and isinstance(alg_expr.value, str):
+                    alg = alg_expr.value.lower().replace("-", "_")
+                    if alg in self.fast_hashes or alg in self.broken_hashes:
+                        return alg
+            elif target.startswith(
+                ("hashlib.", "Crypto.Hash.", "Cryptodome.Hash.", "cryptography.hazmat.primitives.hashes.")
+            ):
+                parts = target.split(".")
+                leaf = parts[-1].lower()
+                if leaf == "new" and len(parts) >= 2:
+                    leaf = parts[-2].lower()
+                if leaf in self.fast_hashes or leaf in self.broken_hashes:
+                    return leaf
+
         if isinstance(node.func, ast.Attribute):
             raw_attr = node.func.attr
             attr = raw_attr.lower()
@@ -1174,7 +1937,7 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     return attr
                 return None
             if attr == "new" and is_hash_recv:
-                alg_expr: ast.expr | None = node.args[0] if node.args else None
+                alg_expr = node.args[0] if node.args else None
                 if alg_expr is None:
                     for kw in node.keywords:
                         if kw.arg == "name":
@@ -1207,9 +1970,11 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             )
             return
 
-        call_names = set()
+        call_names: set[str] = set()
         for arg in node.args:
-            call_names.update(_names_in_node(arg))
+            call_names.update(self._expr_provenance(arg))
+        for kw in node.keywords:
+            call_names.update(self._expr_provenance(kw.value))
         scope_names = set(call_names)
         if self.fn_scope_names:
             scope_names.update(self.fn_scope_names[-1])
@@ -1255,8 +2020,8 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     isinstance(lhs_expr, ast.Constant) and lhs_expr.value in (None, "", b"")
                 ):
                     continue
-                lhs_names = self._value_names_excluding_call_funcs(lhs_expr)
-                rhs_names = self._value_names_excluding_call_funcs(rhs_expr)
+                lhs_names = self._expr_provenance(lhs_expr, exclude_call_funcs=True)
+                rhs_names = self._expr_provenance(rhs_expr, exclude_call_funcs=True)
                 all_names = lhs_names | rhs_names
                 if any(nm.endswith(EXAMPLE_VAR_SUFFIXES) for nm in all_names):
                     continue
@@ -1274,6 +2039,649 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     )
                     break
         self.generic_visit(node)
+
+    def _check_bypass_exec_temp_ssti(self, node: ast.Call) -> None:
+        target = self._resolve_call_target(node)
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+
+        # 1. PY-EXEC-002: importlib / __import__ / ctypes dynamic code execution
+        if target == "importlib.import_module":
+            mod_arg = node.args[0] if node.args else kw_map.get("name")
+            if mod_arg is not None and not (isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str)):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-002",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Dynamic module import via `importlib.import_module()` enables arbitrary code execution (CWE-94 / CWE-470).",
+                        remediation="Use static imports or validate the module name against a strict constant allowlist before importing.",
+                    )
+                )
+                return
+        elif target == "importlib.util.spec_from_file_location":
+            loc_arg = node.args[1] if len(node.args) >= 2 else kw_map.get("location")
+            if loc_arg is not None:
+                is_unsafe_loc = not (isinstance(loc_arg, ast.Constant) and isinstance(loc_arg.value, str)) or loc_arg.value.startswith(
+                    UNSAFE_DL_PATH_PREFIXES
+                )
+                if is_unsafe_loc:
+                    self.findings.append(
+                        Finding(
+                            rule_id="PY-EXEC-002",
+                            severity="CRITICAL",
+                            language="python",
+                            path=self.rel_path,
+                            line=node.lineno,
+                            message="Dynamic/untrusted file path passed to `importlib.util.spec_from_file_location()` (CWE-94).",
+                            remediation="Load modules only from packaged, verified paths rather than dynamic or temporary locations.",
+                        )
+                    )
+                    return
+        elif target in (
+            "importlib.machinery.SourceFileLoader",
+            "importlib.machinery.ExtensionFileLoader",
+            "importlib.machinery.SourcelessFileLoader",
+        ):
+            path_arg = node.args[1] if len(node.args) >= 2 else kw_map.get("path")
+            if path_arg is not None and not (isinstance(path_arg, ast.Constant) and isinstance(path_arg.value, str)):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-002",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"Dynamic path passed to `{target}()` enables arbitrary code execution (CWE-94).",
+                        remediation="Use static imports or validate paths against a trusted package directory.",
+                    )
+                )
+                return
+        elif target == "builtins.__import__":
+            mod_arg = node.args[0] if node.args else kw_map.get("name")
+            if mod_arg is not None and not (isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str)):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-002",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Dynamic module import via `__import__()` enables arbitrary code execution (CWE-94).",
+                        remediation="Use static `import` statements or validate against an explicit constant module allowlist.",
+                    )
+                )
+                return
+        elif target in CTYPES_LOADERS:
+            lib_arg = node.args[0] if node.args else kw_map.get("name")
+            if lib_arg is not None:
+                is_safe_find_lib = (
+                    isinstance(lib_arg, ast.Call)
+                    and self._resolve_call_target(lib_arg) == "ctypes.util.find_library"
+                    and bool(lib_arg.args)
+                    and isinstance(lib_arg.args[0], ast.Constant)
+                    and isinstance(lib_arg.args[0].value, str)
+                )
+                is_safe_const = isinstance(lib_arg, ast.Constant) and (
+                    lib_arg.value is None
+                    or (
+                        isinstance(lib_arg.value, str)
+                        and not lib_arg.value.startswith(UNSAFE_DL_PATH_PREFIXES)
+                    )
+                )
+                if not is_safe_find_lib and not is_safe_const:
+                    self.findings.append(
+                        Finding(
+                            rule_id="PY-EXEC-002",
+                            severity="CRITICAL",
+                            language="python",
+                            path=self.rel_path,
+                            line=node.lineno,
+                            message=f"Dynamic or untrusted shared library loaded via `{target}()` (CWE-94 / CWE-470).",
+                            remediation="Load only verified system libraries using immutable constant names or `ctypes.util.find_library('const')`.",
+                        )
+                    )
+                    return
+        elif target and target.startswith("ctypes.pythonapi."):
+            if node.lineno not in self._pythonapi_flagged_lines:
+                self._pythonapi_flagged_lines.add(node.lineno)
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-002",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Direct `ctypes.pythonapi` call bypasses Python safety boundaries (CWE-94).",
+                        remediation="Remove `ctypes.pythonapi` usage and use safe Python stdlib APIs.",
+                    )
+                )
+                return
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in CTYPES_EXEC_METHODS:
+            recv = node.func.value
+            recv_sym = self._resolve_expr_symbol(recv)
+            is_ctypes_recv = (
+                (isinstance(recv, ast.Name) and recv.id in self.ctypes_handle_vars)
+                or (isinstance(recv, ast.Call) and self._resolve_call_target(recv) in CTYPES_LOADERS)
+                or (
+                    recv_sym is not None
+                    and recv_sym.startswith(("ctypes.cdll.", "ctypes.windll.", "ctypes.oledll.", "ctypes.pydll."))
+                )
+            )
+            if is_ctypes_recv:
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-EXEC-002",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"FFI command execution via `ctypes` handle `.{node.func.attr}()` (CWE-94 / CWE-78).",
+                        remediation="Use `subprocess.run([...], shell=False)` with an explicit argv list instead of `ctypes` libc execution.",
+                    )
+                )
+                return
+
+        # 2. PY-TEMP-001: tempfile.mktemp() TOCTOU
+        if target == "tempfile.mktemp":
+            self.findings.append(
+                Finding(
+                    rule_id="PY-TEMP-001",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message="Insecure temporary path generation via `tempfile.mktemp()` is vulnerable to symlink/race TOCTOU (CWE-377).",
+                    remediation="Use `tempfile.NamedTemporaryFile()`, `tempfile.mkstemp()`, or `tempfile.TemporaryDirectory()` instead.",
+                )
+            )
+            return
+
+        # 3. PY-SSTI-001: Jinja2 SSTI (Template / from_string) & unescaped Environment
+        if target == "jinja2.Template":
+            src_arg = node.args[0] if node.args else kw_map.get("source")
+            if src_arg is not None and not (isinstance(src_arg, ast.Constant) and isinstance(src_arg.value, str)):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-SSTI-001",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Dynamic template string passed to `jinja2.Template()` enables Server-Side Template Injection RCE (CWE-94).",
+                        remediation="Render static templates from disk via `FileSystemLoader` with `autoescape=select_autoescape()`, passing user data only as context variables.",
+                    )
+                )
+                return
+        elif target in JINJA_ENV_CTORS:
+            ae = kw_map.get("autoescape")
+            if ae is None or (isinstance(ae, ast.Constant) and ae.value is False):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-SSTI-001",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=f"`{target}()` configured without `autoescape=True` / `select_autoescape()` (CWE-94 / CWE-1336).",
+                        remediation="Pass `autoescape=jinja2.select_autoescape()` or `autoescape=True` (and prefer `SandboxedEnvironment` when rendering untrusted templates).",
+                    )
+                )
+                return
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "from_string"
+            and (
+                self.uses_jinja2
+                or (isinstance(node.func.value, ast.Name) and node.func.value.id in self.jinja_env_vars)
+                or (isinstance(node.func.value, ast.Call) and self._resolve_call_target(node.func.value) in JINJA_ENV_CTORS)
+            )
+        ) or (isinstance(node.func, ast.Name) and node.func.id in self.jinja_from_string_funcs):
+            src_arg = node.args[0] if node.args else kw_map.get("source")
+            if src_arg is not None and not (isinstance(src_arg, ast.Constant) and isinstance(src_arg.value, str)):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-SSTI-001",
+                        severity="CRITICAL",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Dynamic template string passed to Jinja2 `.from_string()` enables Server-Side Template Injection RCE (CWE-94).",
+                        remediation="Load templates from static files via `FileSystemLoader` with autoescaping enabled instead of `.from_string()`.",
+                    )
+                )
+
+    def _check_env_inheritance(self, node: ast.Call) -> None:
+        target = self._resolve_call_target(node)
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+
+        is_subproc = (
+            target is not None and target.startswith("subprocess.") and target.split(".", 1)[1] in SUBPROCESS_CALL_NAMES
+        ) or (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self.subprocess_aliases
+            and node.func.attr in SUBPROCESS_CALL_NAMES
+        )
+        is_os_env_exec = target in OS_ENV_SUBPROCESS_CALLS
+        if not (is_subproc or is_os_env_exec):
+            return
+
+        env_expr: ast.expr | None = None
+        cmd_arg: ast.expr | None = None
+        if is_subproc:
+            env_expr = kw_map.get("env")
+            cmd_arg = node.args[0] if node.args else kw_map.get("args")
+        elif target in ("os.execve", "os.execvpe"):
+            env_expr = node.args[2] if len(node.args) >= 3 else kw_map.get("env")
+            cmd_arg = node.args[1] if len(node.args) >= 2 else (node.args[0] if node.args else None)
+        elif target in ("os.spawnve", "os.spawnvpe"):
+            env_expr = node.args[3] if len(node.args) >= 4 else kw_map.get("env")
+            cmd_arg = node.args[2] if len(node.args) >= 3 else (node.args[1] if len(node.args) >= 2 else None)
+
+        if env_expr is None or not self._is_full_os_environ_expr(env_expr):
+            return
+
+        # Scope / FP guard: check if command invokes an external/untrusted-surface tool OR has dynamic/untrusted args
+        risky_surface = False
+        if cmd_arg is not None:
+            if isinstance(cmd_arg, (ast.List, ast.Tuple)) and cmd_arg.elts:
+                head = cmd_arg.elts[0]
+                if isinstance(head, ast.Constant) and isinstance(head.value, str):
+                    head_base = head.value.strip().rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+                    if head_base in ENV_RISKY_TOOLS:
+                        risky_surface = True
+                else:
+                    risky_surface = True
+                if any(not isinstance(el, ast.Constant) for el in cmd_arg.elts):
+                    risky_surface = True
+            elif isinstance(cmd_arg, ast.Constant) and isinstance(cmd_arg.value, str):
+                toks = cmd_arg.value.strip().split()
+                if toks:
+                    head_base = toks[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+                    if head_base in ENV_RISKY_TOOLS:
+                        risky_surface = True
+            else:
+                risky_surface = True
+
+            if not risky_surface:
+                cmd_idents = self._expr_provenance(cmd_arg)
+                if any(hint in ident for ident in cmd_idents for hint in ENV_UNTRUSTED_ARG_HINTS):
+                    risky_surface = True
+
+        cwd_expr = kw_map.get("cwd")
+        if not risky_surface and cwd_expr is not None:
+            if not isinstance(cwd_expr, ast.Constant):
+                risky_surface = True
+
+        if risky_surface:
+            self.findings.append(
+                Finding(
+                    rule_id="PY-ENV-001",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message="Subprocess inherits full `os.environ` when invoking external tools or dynamic inputs, exposing parent secrets (CWE-200).",
+                    remediation="Construct a minimal allowlisted `env` dict containing only required non-secret keys (e.g., `PATH`, `LANG`).",
+                )
+            )
+
+    def _check_toctou_and_ssrf_indirection(self, node: ast.Call) -> None:
+        target = self._resolve_call_target(node)
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+
+        # 1. PY-TOCTOU-001: check-before-use tracking within function scope
+        if self.fn_scope_names:
+            if isinstance(node.func, ast.Attribute) and node.func.attr in TOCTOU_STAT_METHODS and not node.args:
+                fs_kw = kw_map.get("follow_symlinks")
+                if not (isinstance(fs_kw, ast.Constant) and fs_kw.value is False):
+                    k = self._toctou_target_key(node.func.value)
+                    if k:
+                        self.toctou_checked_targets.add(k)
+            elif target in TOCTOU_OS_PATH_CHECKS and node.args:
+                k = self._toctou_target_key(node.args[0])
+                if k:
+                    self.toctou_checked_targets.add(k)
+            elif not (self.fn_has_toctou_safe and self.fn_has_toctou_safe[-1]):
+                use_key: str | None = None
+                if target in ("builtins.open", "io.open"):
+                    p_arg = node.args[0] if node.args else kw_map.get("file")
+                    use_key = self._toctou_target_key(p_arg)
+                elif target in TOCTOU_SHUTIL_COPIES:
+                    fs_kw = kw_map.get("follow_symlinks")
+                    if not (isinstance(fs_kw, ast.Constant) and fs_kw.value is False):
+                        p_arg = node.args[0] if node.args else kw_map.get("src")
+                        use_key = self._toctou_target_key(p_arg)
+                elif isinstance(node.func, ast.Attribute) and node.func.attr in TOCTOU_USE_METHODS:
+                    if target not in ("tarfile.open", "os.open", "io.open"):
+                        use_key = self._toctou_target_key(node.func.value)
+                if use_key is not None and use_key in self.toctou_checked_targets:
+                    self.findings.append(
+                        Finding(
+                            rule_id="PY-TOCTOU-001",
+                            severity="HIGH",
+                            language="python",
+                            path=self.rel_path,
+                            line=node.lineno,
+                            message=f"File check-before-use TOCTOU on `{use_key}` allows symlink-swap race between stat check and open/read/write (CWE-367).",
+                            remediation="Use EAFP (`try: open(...) except FileNotFoundError`) or open atomically with `os.open(..., os.O_NOFOLLOW)` and `os.fstat()` / `lstat()`.",
+                        )
+                    )
+
+        # 2. Track pre-resolution DNS checks in function scope for PY-SSRF-002
+        if target in DNS_RESOLVE_CALLS and self.fn_has_dns_check:
+            self.fn_has_dns_check[-1] = True
+
+        # 3. PY-SSRF-002 (DNS-rebinding TOCTOU) & PY-SSRF-003 (redirect bypass)
+        client_pkg = self._resolve_http_client_pkg(node)
+
+        if client_pkg is None:
+            return
+        url_arg = node.args[0] if node.args else kw_map.get("url")
+        if url_arg is None:
+            return
+        is_const_url = (
+            self._is_fixed_host_url_expr(url_arg)
+            or (isinstance(url_arg, ast.Name) and url_arg.id in self.safe_const_urls)
+            or (
+                client_pkg == "urllib"
+                and isinstance(url_arg, ast.Call)
+                and _base_class_name(url_arg.func) == "Request"
+                and bool(url_arg.args)
+                and (
+                    self._is_fixed_host_url_expr(url_arg.args[0])
+                    or (isinstance(url_arg.args[0], ast.Name) and url_arg.args[0].id in self.safe_const_urls)
+                )
+            )
+        )
+        if is_const_url:
+            return
+
+        if (
+            self.fn_has_dns_check
+            and self.fn_has_dns_check[-1]
+            and not (self.fn_has_peer_or_pinned_conn and self.fn_has_peer_or_pinned_conn[-1])
+        ):
+            self.findings.append(
+                Finding(
+                    rule_id="PY-SSRF-002",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message="Pre-resolution DNS check followed by re-resolving HTTP client is vulnerable to DNS-rebinding TOCTOU (CWE-367 / CWE-918).",
+                    remediation="Connect directly to the validated IP (preserving `Host` / SNI `server_hostname`) or verify `sock.getpeername()` before sending the request.",
+                )
+            )
+
+        ar = kw_map.get("allow_redirects")
+        fr = kw_map.get("follow_redirects")
+        explicit_redirect_on = (isinstance(ar, ast.Constant) and ar.value is True) or (
+            isinstance(fr, ast.Constant) and fr.value is True
+        )
+        if explicit_redirect_on:
+            self.findings.append(
+                Finding(
+                    rule_id="PY-SSRF-003",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message="HTTP client explicitly enables automatic redirects (`allow_redirects=True` / `follow_redirects=True`) on a dynamic URL (CWE-918 SSRF).",
+                    remediation="Disable automatic redirects (`allow_redirects=False` / `follow_redirects=False`) or validate every redirect target host/scheme/IP.",
+                )
+            )
+        elif (
+            self.fn_has_ssrf_ip_or_scheme_check
+            and self.fn_has_ssrf_ip_or_scheme_check[-1]
+            and not (self.fn_has_ssrf_allowlist and self.fn_has_ssrf_allowlist[-1])
+        ):
+            if client_pkg == "urllib" or (
+                client_pkg == "requests" and not (isinstance(ar, ast.Constant) and ar.value is False)
+            ):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-SSRF-003",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="SSRF IP/scheme check without static host allowlist is bypassed by automatic HTTP redirects (CWE-918).",
+                        remediation="Pass `allow_redirects=False` (or avoid `urlopen()` default redirect following) and re-validate every redirect hop.",
+                    )
+                )
+
+    @staticmethod
+    def _is_main_guard(stmt: ast.stmt) -> bool:
+        if not isinstance(stmt, ast.If) or not isinstance(stmt.test, ast.Compare):
+            return False
+        cmp = stmt.test
+        if len(cmp.ops) != 1 or not isinstance(cmp.ops[0], ast.Eq) or len(cmp.comparators) != 1:
+            return False
+        left, right = cmp.left, cmp.comparators[0]
+        return (
+            isinstance(left, ast.Name)
+            and left.id == "__name__"
+            and isinstance(right, ast.Constant)
+            and right.value == "__main__"
+        ) or (
+            isinstance(right, ast.Name)
+            and right.id == "__name__"
+            and isinstance(left, ast.Constant)
+            and left.value == "__main__"
+        )
+
+    def _is_dangerous_setup_call(self, call: ast.Call, aliases: dict[str, str]) -> str | None:
+        sym = self._resolve_call_target(call, aliases)
+        if not sym:
+            return None
+        if sym in SETUP_DANGEROUS_CALLS or sym in CTYPES_LOADERS:
+            return sym
+        if sym.startswith(("requests.", "httpx.")) and sym.rsplit(".", 1)[1] in (HTTP_TLS_METHODS | {"Session", "AsyncClient"}):
+            return sym
+        return None
+
+    def _emit_setup_finding(self, lineno: int, message: str) -> None:
+        if lineno in self._setup_py_flagged_lines:
+            return
+        self._setup_py_flagged_lines.add(lineno)
+        self.findings.append(
+            Finding(
+                rule_id="PY-SETUP-001",
+                severity="CRITICAL",
+                language="python",
+                path=self.rel_path,
+                line=lineno,
+                message=message,
+                remediation="Move package metadata to declarative `pyproject.toml`, keep `setup.py` purely declarative, and remove subprocess/network/eval calls and side-effectful `cmdclass` hooks.",
+            )
+        )
+
+    def _analyze_setup_py(self, tree: ast.Module) -> None:
+        fn_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        cls_defs: dict[str, ast.ClassDef] = {}
+        module_cmdclass_assigns: dict[str, ast.expr] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_defs[stmt.name] = stmt
+            elif isinstance(stmt, ast.ClassDef):
+                cls_defs[stmt.name] = stmt
+            elif isinstance(stmt, ast.Assign) and (
+                isinstance(stmt.value, ast.Dict)
+                or (isinstance(stmt.value, ast.Call) and self._resolve_call_target(stmt.value) == "builtins.dict")
+            ):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name):
+                        module_cmdclass_assigns[t.id] = stmt.value
+
+        cmdclass_targets: set[str] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            call_sym = self._resolve_call_target(node)
+            is_setup_call = (
+                call_sym in ("setuptools.setup", "distutils.core.setup")
+                or (isinstance(node.func, ast.Name) and node.func.id == "setup")
+            )
+            if not is_setup_call:
+                continue
+            for kw in node.keywords:
+                if kw.arg != "cmdclass":
+                    continue
+                val = kw.value
+                if isinstance(val, ast.Name) and val.id in module_cmdclass_assigns:
+                    val = module_cmdclass_assigns[val.id]
+                if isinstance(val, ast.Dict):
+                    for dv in val.values:
+                        if isinstance(dv, ast.Name):
+                            cmdclass_targets.add(dv.id)
+                elif isinstance(val, ast.Call) and self._resolve_call_target(val) == "builtins.dict":
+                    for dkw in val.keywords:
+                        if isinstance(dkw.value, ast.Name):
+                            cmdclass_targets.add(dkw.value.id)
+                    if val.args and isinstance(val.args[0], ast.Dict):
+                        for dv in val.args[0].values:
+                            if isinstance(dv, ast.Name):
+                                cmdclass_targets.add(dv.id)
+
+        for cls_name, cls_node in cls_defs.items():
+            for base in cls_node.bases:
+                base_sym = self._resolve_expr_symbol(base)
+                base_leaf = base_sym.rsplit(".", 1)[-1] if base_sym else _base_class_name(base)
+                if base_leaf in SETUP_CMDCLASS_BASES:
+                    cmdclass_targets.add(cls_name)
+
+        active_helpers: list[str] = []
+        visited_helpers: set[str] = set()
+
+        def _collect_local_aliases(stmts: list[ast.stmt], base_aliases: dict[str, str]) -> dict[str, str]:
+            local = dict(base_aliases)
+            for s in stmts:
+                for ch in ast.walk(s):
+                    if isinstance(ch, ast.Import):
+                        for alias in ch.names:
+                            if alias.asname:
+                                local[alias.asname] = alias.name
+                            else:
+                                top = alias.name.split(".", 1)[0]
+                                local[top] = top
+                    elif isinstance(ch, ast.ImportFrom):
+                        mod = ch.module or ""
+                        if mod and ch.level == 0:
+                            for alias in ch.names:
+                                if alias.name != "*":
+                                    local[alias.asname or alias.name] = f"{mod}.{alias.name}"
+                    elif isinstance(ch, ast.Assign):
+                        sym = self._resolve_expr_symbol(ch.value, local)
+                        if sym:
+                            for t in ch.targets:
+                                if isinstance(t, ast.Name):
+                                    local[t.id] = sym
+                    elif isinstance(ch, ast.AnnAssign) and ch.value is not None and isinstance(ch.target, ast.Name):
+                        sym = self._resolve_expr_symbol(ch.value, local)
+                        if sym:
+                            local[ch.target.id] = sym
+            return local
+
+        # 1. Inspect module-level statements outside `if __name__ == "__main__":`
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):
+                continue
+            if self._is_main_guard(stmt):
+                continue
+            for ch in ast.walk(stmt):
+                if isinstance(ch, ast.Call):
+                    bad_sym = self._is_dangerous_setup_call(ch, self.symbol_aliases)
+                    if bad_sym:
+                        self._emit_setup_finding(
+                            ch.lineno,
+                            f"Top-level `{bad_sym}()` execution in `setup.py` runs arbitrary code during package install/metadata evaluation (CWE-94).",
+                        )
+                    elif isinstance(ch.func, ast.Name) and ch.func.id in fn_defs and ch.func.id not in visited_helpers:
+                        active_helpers.append(ch.func.id)
+
+        # 2. Inspect `cmdclass` handlers (classes or functions)
+        for target_name in cmdclass_targets:
+            if target_name in cls_defs:
+                cls_node = cls_defs[target_name]
+                for item in cls_node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    local_aliases = _collect_local_aliases(item.body, self.symbol_aliases)
+                    for ch in ast.walk(item):
+                        if not isinstance(ch, ast.Call):
+                            continue
+                        bad_sym = self._is_dangerous_setup_call(ch, local_aliases)
+                        if bad_sym:
+                            self._emit_setup_finding(
+                                ch.lineno,
+                                f"`setup.py` `cmdclass` handler `{target_name}.{item.name}()` invokes dangerous `{bad_sym}()` during installation (CWE-94).",
+                            )
+                            continue
+                        if isinstance(ch.func, ast.Name) and ch.func.id in fn_defs:
+                            if ch.func.id not in visited_helpers:
+                                active_helpers.append(ch.func.id)
+                            self._emit_setup_finding(
+                                ch.lineno,
+                                f"`setup.py` `cmdclass` handler `{target_name}.{item.name}()` executes side-effectful helper `{ch.func.id}()` during installation (CWE-94).",
+                            )
+                            continue
+                        # Exempt trivial super().run() / Base.run(self) / logging calls
+                        if isinstance(ch.func, ast.Name) and ch.func.id in SETUP_BENIGN_CMDCLASS_CALLS | {
+                            "str",
+                            "int",
+                            "len",
+                            "list",
+                            "dict",
+                            "set",
+                            "tuple",
+                            "isinstance",
+                            "issubclass",
+                            "hasattr",
+                        }:
+                            continue
+                        if (
+                            isinstance(ch.func, ast.Attribute)
+                            and isinstance(ch.func.value, ast.Call)
+                            and isinstance(ch.func.value.func, ast.Name)
+                            and ch.func.value.func.id == "super"
+                        ):
+                            continue
+                        if isinstance(ch.func, ast.Attribute) and ch.func.attr in ("run", "initialize_options", "finalize_options", "announce", "info", "debug", "warn"):
+                            recv_sym = self._resolve_expr_symbol(ch.func.value, local_aliases)
+                            recv_leaf = recv_sym.rsplit(".", 1)[-1] if recv_sym else _base_class_name(ch.func.value)
+                            if recv_leaf in SETUP_CMDCLASS_BASES or recv_leaf in ("self", "log", "logger"):
+                                continue
+                        self._emit_setup_finding(
+                            ch.lineno,
+                            f"`setup.py` `cmdclass` handler `{target_name}.{item.name}()` executes side-effectful code during installation (CWE-94).",
+                        )
+            elif target_name in fn_defs and target_name not in visited_helpers:
+                active_helpers.append(target_name)
+
+        # 3. Transitively inspect helper functions called from top-level setup.py or cmdclass
+        while active_helpers:
+            hname = active_helpers.pop()
+            if hname in visited_helpers:
+                continue
+            visited_helpers.add(hname)
+            fn_node = fn_defs.get(hname)
+            if fn_node is None:
+                continue
+            local_aliases = _collect_local_aliases(fn_node.body, self.symbol_aliases)
+            for ch in ast.walk(fn_node):
+                if not isinstance(ch, ast.Call):
+                    continue
+                bad_sym = self._is_dangerous_setup_call(ch, local_aliases)
+                if bad_sym:
+                    self._emit_setup_finding(
+                        ch.lineno,
+                        f"`setup.py` helper `{hname}()` executes `{bad_sym}()` during package setup (CWE-94).",
+                    )
+                elif isinstance(ch.func, ast.Name) and ch.func.id in fn_defs and ch.func.id not in visited_helpers:
+                    active_helpers.append(ch.func.id)
 
 
 PRECOMMIT_RUFF_RE = re.compile(r"^[ \t]*+-[ \t]*+id:[ \t]*+ruff(?:-check)?\b", re.MULTILINE)

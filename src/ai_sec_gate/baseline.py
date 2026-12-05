@@ -24,6 +24,48 @@ _COLLAPSE_STARS_RE = re.compile(r"\*++")
 _MAX_EXCLUDE_PATTERN_LEN = 256
 _MAX_EXCLUDE_WILDCARDS = 6
 
+NON_SUPPRESSIBLE_INLINE_RULES: frozenset[str] = frozenset(
+    {
+        "SEC-UNICODE-001",
+        "CI-INJECT-001",
+        "CFG-GIT-001",
+        "CFG-YARN-001",
+        "CFG-MAKE-001",
+        "MCP-SECRET-001",
+        "PY-EXEC-001",
+        "PY-EXEC-002",
+        "PY-SQL-001",
+        "PY-TLS-001",
+        "PY-DESER-001",
+        "PY-CRYPTO-001",
+        "PY-CRYPTO-003",
+        "PY-AUTH-005",
+        "PY-AI-001",
+        "PY-AI-002",
+        "PY-SETUP-001",
+        "PY-SSTI-001",
+        "RS-BUILD-001",
+        "RS-CRYPTO-001",
+        "RS-TLS-001",
+        "JS-CRYPTO-001",
+        "JS-RAND-001",
+        "JS-EXEC-001",
+        "JS-TLS-001",
+        "JS-AUTH-005",
+        "GO-CRYPTO-001",
+        "GO-TLS-001",
+        "GO-EXEC-001",
+        "GO-SQL-001",
+    }
+)
+
+NON_SUPPRESSIBLE_CONFIG_RULES: frozenset[str] = frozenset(
+    {
+        "SEC-SCOPE-001",
+        "SEC-SUPPRESS-001",
+    }
+)
+
 
 def _read_lines(root: pathlib.Path, rel_path: str, cache: dict[str, list[str] | None]) -> list[str] | None:
     if rel_path not in cache:
@@ -36,14 +78,20 @@ def is_inline_suppressed(
     root: pathlib.Path,
     finding: Finding,
     file_cache: dict[str, list[str] | None],
+    *,
+    strict_suppressions: bool = False,
 ) -> bool:
     """Return True if finding line or immediately preceding line has `# ai-sec-gate: ignore[RULE-ID]`."""
+    if strict_suppressions:
+        return False
+    target_rule = finding.rule_id.upper()
+    if target_rule in NON_SUPPRESSIBLE_INLINE_RULES or target_rule in NON_SUPPRESSIBLE_CONFIG_RULES:
+        return False
     if finding.line <= 0 or not finding.path:
         return False
     lines = _read_lines(root, finding.path, file_cache)
     if not lines:
         return False
-    target_rule = finding.rule_id.upper()
     # 1. Trailing/inline comment on the finding's own line
     if 1 <= finding.line <= len(lines):
         m = INLINE_IGNORE_RE.search(lines[finding.line - 1])
@@ -158,17 +206,30 @@ def _matches_exclude(rel_path: str, patterns: list[str]) -> bool:
     return False
 
 
+def matches_exclude(rel_path: str, patterns: list[str]) -> bool:
+    return _matches_exclude(rel_path, patterns)
+
+
 def apply_filters_and_suppressions(
     root: pathlib.Path,
     adapter_results: list[AdapterResult],
     cfg: dict[str, Any],
     *,
     baseline_path: pathlib.Path | None = None,
+    strict_suppressions: bool = False,
+    include_ignored: bool = False,
+    suppressed_rules_out: dict[str, int] | None = None,
 ) -> tuple[int, list[Finding]]:
     """Filter findings by config excludes, disabled rules, inline ignores, and baseline.
 
     Returns (suppressed_count, raw_unsuppressed_before_baseline_findings).
     """
+    if strict_suppressions:
+        all_findings: list[Finding] = []
+        for res in adapter_results:
+            all_findings.extend(res.findings)
+        return 0, all_findings
+
     scan_cfg = cfg.get("scan", {})
     exclude_patterns = [str(p) for p in scan_cfg.get("exclude", [])]
     disabled_rules = {str(r).strip().upper() for r in scan_cfg.get("disable_rules", [])}
@@ -186,23 +247,31 @@ def apply_filters_and_suppressions(
     suppressed = 0
     post_config_findings: list[Finding] = []
 
+    def _record_suppression(rule_id: str) -> None:
+        nonlocal suppressed
+        suppressed += 1
+        if suppressed_rules_out is not None:
+            suppressed_rules_out[rule_id] = suppressed_rules_out.get(rule_id, 0) + 1
+
     for res in adapter_results:
         if not res.findings:
             continue
         kept: list[Finding] = []
         for f in res.findings:
-            if f.rule_id.upper() in disabled_rules:
-                suppressed += 1
+            rid_upper = f.rule_id.upper()
+            can_config_suppress = rid_upper not in NON_SUPPRESSIBLE_CONFIG_RULES
+            if can_config_suppress and rid_upper in disabled_rules:
+                _record_suppression(f.rule_id)
                 continue
-            if exclude_patterns and _matches_exclude(f.path, exclude_patterns):
-                suppressed += 1
+            if can_config_suppress and not include_ignored and exclude_patterns and _matches_exclude(f.path, exclude_patterns):
+                _record_suppression(f.rule_id)
                 continue
-            if is_inline_suppressed(root, f, file_cache):
-                suppressed += 1
+            if is_inline_suppressed(root, f, file_cache, strict_suppressions=False):
+                _record_suppression(f.rule_id)
                 continue
             post_config_findings.append(f)
-            if baseline_fps and finding_fingerprint(root, f, file_cache) in baseline_fps:
-                suppressed += 1
+            if can_config_suppress and baseline_fps and finding_fingerprint(root, f, file_cache) in baseline_fps:
+                _record_suppression(f.rule_id)
                 continue
             kept.append(f)
         res.findings = kept

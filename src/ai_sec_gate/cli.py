@@ -129,6 +129,10 @@ def _format_text(
         lines.append(
             f"Suppressed: {report.suppressed_count} finding(s) via inline ignore, baseline, or .ai-sec-gate.toml."
         )
+    if report.ignored_files_skipped:
+        lines.append(
+            f"Ignored files skipped: {report.ignored_files_skipped} (pass --include-ignored to audit)."
+        )
 
     if report.probes:
         lines.append("")
@@ -234,6 +238,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--prove",
         action="store_true",
         help="Also run isolated red-team hook probes (required to reach Level 4).",
+    )
+    check_p.add_argument(
+        "--strict-suppressions",
+        action="store_true",
+        help="Bypass inline ignores, disable_rules, excludes, and baseline files to audit all hidden findings.",
+    )
+    check_p.add_argument(
+        "--include-ignored",
+        action="store_true",
+        help="Scan normally-ignored directories (build, dist, vendor, scratch, .gitignore, scan.exclude) across all adapters.",
     )
 
     prove_p = sub.add_parser("prove", help="Clone target into a temp workspace and prove its hooks block planted flaws.")
@@ -369,6 +383,8 @@ def main(argv: list[str] | None = None) -> int:
                     only_rules=rule_filters or None,
                     only_posture=posture_filters,
                     trust_repo_config=False,
+                    strict_suppressions=getattr(args, "strict_suppressions", False),
+                    include_ignored=getattr(args, "include_ignored", False),
                 )
                 report.target = display_target
         except RemoteTargetError as exc:
@@ -424,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
                 write_baseline_path=write_baseline_arg,
                 only_rules=rule_filters or None,
                 only_posture=posture_filters,
+                strict_suppressions=getattr(args, "strict_suppressions", False),
+                include_ignored=getattr(args, "include_ignored", False),
             )
             probes_ok = (bool(report.probes) and all(p.blocked for p in report.probes)) if args.prove else True
             if targeted_parts:
