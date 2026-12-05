@@ -1,0 +1,65 @@
+name: fleet-check
+
+on:
+  release:
+    types: [published]
+  schedule:
+    # Weekly Monday 13:00 UTC: audit all public portfolio repos against current ai-sec-gate
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-fleet:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - name: Scan all public repositories against current ai-sec-gate
+        run: |
+          uv sync
+          REPOS=(
+            "rctruta/ai-sec-gate"
+            "rctruta/ai-agent-utils"
+            "rctruta/ashby-location-filter"
+            "rctruta/harness-bench"
+            "rctruta/nodes26"
+            "rctruta/rctruta.github.io"
+          )
+          TOOL_VER="$(.venv/bin/python -c 'import ai_sec_gate; print(ai_sec_gate.__version__)')"
+          FAILED=0
+          {
+            echo "## ai-sec-gate Fleet Audit (v${TOOL_VER})"
+            echo ""
+            echo "| Repository | Status |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for REPO in "${REPOS[@]}"; do
+            SLUG="${REPO##*/}"
+            REPORT="/tmp/fleet-${SLUG}.md"
+            if .venv/bin/python -m ai_sec_gate check "https://github.com/${REPO}" --min-level 3 --report "$REPORT"; then
+              echo "| \`${REPO}\` | PASS (Level 3+) |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| \`${REPO}\` | **FAIL** |" >> "$GITHUB_STEP_SUMMARY"
+              FAILED=1
+            fi
+          done
+
+          for REPO in "${REPOS[@]}"; do
+            SLUG="${REPO##*/}"
+            REPORT="/tmp/fleet-${SLUG}.md"
+            if [ -f "$REPORT" ] && grep -q "Finding" "$REPORT"; then
+              {
+                echo ""
+                echo "### Findings: \`${REPO}\`"
+                cat "$REPORT"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          exit "$FAILED"

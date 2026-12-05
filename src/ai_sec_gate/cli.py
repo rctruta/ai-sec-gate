@@ -269,7 +269,10 @@ def _write_sidecar_outputs(report: SecurityReport, args: argparse.Namespace) -> 
     if getattr(args, "badge", None):
         badge_path = pathlib.Path(args.badge)
         badge_path.parent.mkdir(parents=True, exist_ok=True)
-        badge_path.write_text(json.dumps(report.to_shields_badge(), indent=2) + "\n", encoding="utf-8")
+        badge_path.write_text(
+            json.dumps(report.to_shields_badge(tool_version=__version__), indent=2) + "\n",
+            encoding="utf-8",
+        )
     if getattr(args, "sarif", None):
         sarif_path = pathlib.Path(args.sarif)
         sarif_path.parent.mkdir(parents=True, exist_ok=True)
@@ -455,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
     elif args.format == "shields":
-        print(json.dumps(report.to_shields_badge(), indent=2))
+        print(json.dumps(report.to_shields_badge(tool_version=__version__), indent=2))
     elif args.format == "sarif":
         print(json.dumps(report.to_sarif(__version__), indent=2))
     elif args.format == "markdown":

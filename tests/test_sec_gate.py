@@ -893,8 +893,15 @@ def test_pruned_walk_shields_badge_and_level3_ux_tip(tmp_path: pathlib.Path, cap
     rc = main(["check", str(tmp_path), "--min-level", "3", "--badge", str(badge_file), "--format", "shields", "--no-external-sast"])
     assert rc == 1
     shields_out = json.loads(capsys.readouterr().out)
+    from ai_sec_gate import __version__
+
     assert shields_out["schemaVersion"] == 1
-    assert shields_out["message"] == "Level 2 · naive"
+    expected_msg = (
+        f"Level 2 · naive (v{__version__.lstrip('v')})"
+        if __version__ != "0.0.0-dev"
+        else "Level 2 · naive"
+    )
+    assert shields_out["message"] == expected_msg
     assert shields_out["isError"] is True
     assert json.loads(badge_file.read_text(encoding="utf-8")) == shields_out
 

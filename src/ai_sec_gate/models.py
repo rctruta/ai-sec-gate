@@ -109,8 +109,12 @@ class SecurityReport:
             "probes": [asdict(p) for p in self.probes],
         }
 
-    def to_shields_badge(self, label: str = "ai-sec-gate") -> dict[str, object]:
-        """Build a Shields.io Endpoint v1 JSON payload reflecting actual maturity."""
+    def to_shields_badge(
+        self,
+        label: str = "ai-sec-gate",
+        tool_version: str | None = None,
+    ) -> dict[str, object]:
+        """Build a Shields.io Endpoint v1 JSON payload reflecting actual maturity and scanner version."""
         palette = {
             MaturityLevel.LEVEL_1_BROKEN: ("Level 1 · broken", "e05d44"),
             MaturityLevel.LEVEL_2_NAIVE: ("Level 2 · naive", "dfb317"),
@@ -118,6 +122,8 @@ class SecurityReport:
             MaturityLevel.LEVEL_4_VERIFIED: ("Level 4 · verified", "4c1"),
         }
         message, color = palette[self.level]
+        if tool_version and tool_version != "0.0.0-dev":
+            message = f"{message} (v{tool_version.lstrip('v')})"
         return {
             "schemaVersion": 1,
             "label": label,
