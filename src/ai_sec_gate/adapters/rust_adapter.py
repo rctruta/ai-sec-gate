@@ -51,6 +51,77 @@ RS_SHELL_CMD_RE = re.compile(
 RS_TLS_BYPASS_RE = re.compile(
     r"\.\s*+danger_accept_invalid_(?:certs|hostnames)\s*+\(\s*+true\s*+\)"
 )
+RS_BUILD_CMD_NEW_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*+)\s*+::\s*+new\s*+\(\s*+(?:\"([^\n\"]{1,120}+)\"|([^\"\n)][^\n)]{0,119}+))"
+)
+RS_USE_COMMAND_ALIAS_RE = re.compile(r"\bCommand\s++as\s++([A-Za-z_][A-Za-z0-9_]*+)\b")
+RS_BUILD_NET_RE = re.compile(
+    r"\b(?:TcpStream\s*+::\s*+connect|UdpSocket\s*+::\s*+bind|reqwest\s*+::|ureq\s*+::|hyper\s*+::|curl\s*+::)"
+)
+RS_BUILD_SENSITIVE_RE = re.compile(
+    r"(?:\.ssh\b|\.aws\b|\.kube\b|\.npmrc\b|\.netrc\b|GITHUB_TOKEN|AWS_SECRET|AWS_ACCESS_KEY|NPM_TOKEN|CARGO_REGISTRY_TOKEN|/etc/passwd|/etc/shadow|\bid_rsa\b|\bid_ed25519\b)"
+)
+DANGEROUS_RS_BUILD_TOOLS = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "fish",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "curl",
+        "wget",
+        "fetch",
+        "pip",
+        "pip3",
+        "uv",
+        "uvx",
+        "npm",
+        "npx",
+        "yarn",
+        "pnpm",
+        "bun",
+        "bunx",
+        "python",
+        "python2",
+        "python3",
+        "node",
+        "ruby",
+        "perl",
+        "nc",
+        "ncat",
+        "socat",
+        "ssh",
+        "scp",
+    }
+)
+BENIGN_RS_BUILD_TOOL_TOKENS = frozenset(
+    {
+        "rustc",
+        "cargo",
+        "git",
+        "cc",
+        "cxx",
+        "clang",
+        "gcc",
+        "cmake",
+        "ninja",
+        "pkg_config",
+        "protoc",
+        "llvm_config",
+        "ar",
+        "ld",
+        "make",
+        "nmake",
+        "bindgen",
+        "rustfmt",
+    }
+)
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
@@ -367,14 +438,21 @@ class RustAdapter(LanguageAdapter):
         pw_kws = list(crypto_cfg["password_identifiers"])
         cmp_kws = list(crypto_cfg["secret_compare_identifiers"])
 
+        is_build_rs = rel == "build.rs" or rel.endswith("/build.rs")
         uses_backtracking_regex_crate = "fancy_regex" in prod_raw or "pcre2" in prod_raw
-        needs_no_comments = uses_backtracking_regex_crate or "Command" in prod_raw
+        needs_no_comments = is_build_rs or uses_backtracking_regex_crate or "Command" in prod_raw
         no_comments = (
             strip_c_comments(prod_raw, blank_strings=False, single_quote_strings=False)
             if needs_no_comments
             else ""
         )
         nc_lines = no_comments.splitlines() if needs_no_comments else []
+        cmd_aliases: set[str] = {"Command"}
+        if is_build_rs:
+            for nc_ln in nc_lines:
+                if "use " in nc_ln and "Command" in nc_ln:
+                    for am in RS_USE_COMMAND_ALIAS_RE.finditer(nc_ln):
+                        cmd_aliases.add(am.group(1))
         raw_lines = prod_raw.splitlines()
         st_lines = structural.splitlines()
         rs_scopes = _compute_rs_fn_scopes(st_lines)
@@ -413,6 +491,54 @@ class RustAdapter(LanguageAdapter):
                             line=lineno,
                             message="Shell command invocation via `Command::new(shell)` with `-c`/`/C` enables command injection.",
                             remediation="Invoke the target binary directly with `Command::new(prog).args([...])` instead of through a shell.",
+                        )
+                    )
+
+            # 0c. Cargo build.rs arbitrary execution / network / credential escape (RS-BUILD-001)
+            if is_build_rs and idx < len(nc_lines):
+                nc_line = nc_lines[idx]
+                build_msg: str | None = None
+                if any(alias in nc_line for alias in cmd_aliases):
+                    nc_window = " ".join(nc_lines[idx : min(len(nc_lines), idx + 3)])
+                    for cm in RS_BUILD_CMD_NEW_RE.finditer(nc_window):
+                        if cm.start() >= len(nc_line):
+                            break
+                        alias_name = cm.group(1)
+                        if alias_name not in cmd_aliases:
+                            continue
+                        lit_tool = cm.group(2)
+                        dyn_arg = cm.group(3)
+                        if lit_tool is not None:
+                            tool_base = lit_tool.strip().rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+                            if tool_base in DANGEROUS_RS_BUILD_TOOLS:
+                                build_msg = (
+                                    f"Cargo `build.rs` invokes dangerous shell/network/package tool `{lit_tool}` via `{alias_name}::new()`."
+                                )
+                                break
+                        elif dyn_arg is not None:
+                            arg_tokens = {
+                                tok.lower().replace("-", "_")
+                                for tok in RS_IDENT_RE.findall(dyn_arg)
+                            }
+                            if not (arg_tokens & BENIGN_RS_BUILD_TOOL_TOKENS):
+                                build_msg = (
+                                    f"Cargo `build.rs` invokes dynamic/unverified executable via `{alias_name}::new()`."
+                                )
+                                break
+                if build_msg is None and RS_BUILD_NET_RE.search(nc_line):
+                    build_msg = "Cargo `build.rs` opens network socket or HTTP client during build."
+                if build_msg is None and RS_BUILD_SENSITIVE_RE.search(nc_line):
+                    build_msg = "Cargo `build.rs` accesses sensitive user credential path or secret token."
+                if build_msg is not None:
+                    findings.append(
+                        Finding(
+                            rule_id="RS-BUILD-001",
+                            severity="HIGH",
+                            language=self.language,
+                            path=rel,
+                            line=lineno,
+                            message=build_msg,
+                            remediation="Keep `build.rs` deterministic and offline (`cc::Build`, `OUT_DIR`, `cargo:rerun-if-changed`) without shells, network I/O, or credential access.",
                         )
                     )
 

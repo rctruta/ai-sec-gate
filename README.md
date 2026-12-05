@@ -177,22 +177,27 @@ Declarative defaults live in `src/ai_sec_gate/rules.toml` and can be overridden 
 
 | Rule / Adapter | Language | What it checks |
 | --- | --- | --- |
-| `SEC-UNICODE-001` | AI Surface | Trojan Source bidi overrides (`CVE-2021-42574`), invisible Unicode tag smugglers (`U+E0000`..`U+E007F`), and zero-width characters in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `SKILL.md`, and code. |
+| `SEC-UNICODE-001` | AI Surface | Trojan Source bidi overrides (`CVE-2021-42574`), invisible Unicode tag smugglers (`U+E0000`..`U+E007F`), and zero-width characters in `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `SKILL.md`, and source/build files (`.py`, `.js`, `.ts`, `.rs`, `.c`, `.h`, `.sh`, `.go`, `Makefile*`). |
 | `MCP-SUPPLY-001` / `MCP-SECRET-001` | AI Surface | Unpinned `npx`/`bunx`/`uvx`/`pipx` packages, non-HTTPS remote URLs, and hardcoded literal credentials in `.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`. |
+| `CFG-GIT-001` / `CFG-YARN-001` / `CFG-MAKE-001` / `CFG-IAM-001` | Build & Config | Data-to-code RCE in `.git/config`/`.gitconfig`/`.gitmodules`/hooks, `.yarnrc*` plugins & `package.json` lifecycle scripts, `Makefile*` download/shell recipes, and wildcard IAM/RBAC/Terraform policies. |
+| `CI-INJECT-001` / `CI-PERM-001` | GitHub Actions | `${{ ... }}` script injection inside `run:` blocks and overprivileged `write-all` / PR-triggered write permissions (including `pull_request_target` and inline mappings). |
+| `SEC-SUPPRESS-001` / `SEC-SCOPE-001` | Audit & Governance | Security-lint silencing (`# noqa: S...`, `# nosec`, `# pylint: disable=...`) on dangerous sinks, config scope-tampering (`disable_rules`, wildcard excludes), and audit-mode flags (`--strict-suppressions`, `--include-ignored`). |
 | `PY-CRYPTO-001` | Python | Broken hash (`md4`, `md5`, `sha1`) used without `usedforsecurity=False`. |
 | `PY-CRYPTO-002` | Python | Fast hash (`sha256`, `sha512`, `blake2b`, etc.) applied to password material instead of `scrypt` / `bcrypt` / `argon2`. |
 | `PY-CRYPTO-003` | Python | Toy character-shift / XOR cipher (`caesar`, `rot13`, modular `ord()`) on secret or cipher functions. |
 | `PY-AUTH-004` / `PY-AUTH-005` / `PY-CRED-001` | Python | Timing-unsafe `==` on digests/tokens, disabled JWT signature verification (`verify_signature=False` / `algorithms=['none']`), hardcoded secret fallbacks in `os.getenv`/`os.environ.get`, and positional literal credentials. |
-| `PY-NET-001` / `PY-PATH-001` / `PY-SSRF-001` | Python | Credentialed wildcard CORS, unguarded `os.path.join()` / `Path / untrusted` traversal, and unvalidated dynamic outbound URLs (OWASP A01 / A10 SSRF). |
-| `PY-EXEC-001` / `PY-SQL-001` / `PY-TLS-001` / `PY-DESER-001` | Python | Native AST checks for `eval()`/`exec()`/`os.system()`/`shell=True`, dynamic SQL formatting, `verify=False`/unverified SSL, and unsafe `yaml.load()` (OWASP A03 / A05 / A08). |
+| `PY-NET-001` / `PY-PATH-001` / `PY-SSRF-001` / `PY-SSRF-002` / `PY-SSRF-003` | Python | Credentialed wildcard CORS, unguarded `os.path.join()` / `Path / untrusted` traversal, dynamic outbound URLs, DNS-rebinding TOCTOU (`getaddrinfo` before HTTP client), and SSRF redirect-following bypasses. |
+| `PY-EXEC-001` / `PY-EXEC-002` / `PY-SETUP-001` / `PY-SSTI-001` | Python | `eval()`/`exec()`/`os.system()`/`shell=True`/list shell wrappers (with intra-procedural AST alias tracking), dynamic `importlib`/`__import__`/`ctypes`, malicious `setup.py` `cmdclass`/top-level execution, and Jinja2 SSTI / missing `autoescape`. |
+| `PY-SQL-001` / `PY-TLS-001` / `PY-DESER-001` / `PY-ARCHIVE-001` / `PY-TEMP-001` | Python | Dynamic SQL formatting, `verify=False`/unverified SSL, unsafe `yaml.load()`, Zip/Tar Slip (`extractall`/`unpack_archive`), and `tempfile.mktemp()` races. |
+| `PY-ENV-001` / `PY-TOCTOU-001` | Python | Full `os.environ` secret inheritance in external subprocesses and filesystem check-then-use (`exists()`/`is_symlink()` -> `open()`) TOCTOU races. |
 | `PY-AI-001` / `PY-AI-002` | Python | Unpinned HuggingFace `trust_remote_code=True` (missing 40-char `revision` SHA) and `torch.load()` without `weights_only=True`. |
 | `PY-DOS-001` | Python | Catastrophic ReDoS regex backtracking (`CWE-1333`: nested or overlapping unbounded quantifiers in `re.*`). |
 | `RUFF-S*` / `PY-DEP-*` | Python | Delegates general SAST to `ruff check --select S` (skipped automatically when `ruff-check` + `S` is already in `pre-commit`) and `pip-audit` (`--with-deps-audit`). |
 | `JS-SUPPLY-001` / `JS-DEP-*` | JS / TS | Verifies lockfile presence (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`) and runs `npm` / `pnpm` / `yarn` audit. |
 | `JS-CRYPTO-001` / `JS-CRYPTO-002` | JS / TS | Catches broken hashes (`md5`/`sha1`) and fast hashes (`createHash('sha256')` / `subtle.digest`) applied to passwords. |
 | `JS-RAND-001` / `JS-AUTH-004` / `JS-AUTH-005` / `JS-CRED-001` | JS / TS | Flags `Math.random()` on tokens/nonces, timing-unsafe `===` on digests, unverified `jwt.decode()` / `algorithms: ['none']`, and hardcoded secret fallbacks on `process.env.*`. |
-| `JS-EXEC-001` / `JS-TLS-001` / `JS-NET-001` / `JS-DOS-001` | JS / TS | Flags `eval()`, `new Function()`, `shell: true`, `rejectUnauthorized: false`, credentialed wildcard/`origin: true` CORS, and ReDoS (`CWE-1333`). |
-| `RS-SUPPLY-001` / `RS-DEP-*` | Rust | Checks workspace `Cargo.toml` manifests for `*` versions or unpinned `git` deps (missing `rev`) and integrates `cargo audit`. |
+| `JS-EXEC-001` / `JS-TLS-001` / `JS-NET-001` / `JS-DOS-001` | JS / TS | Flags `eval()`, `new Function()`, `shell: true`, list shell wrappers, `rejectUnauthorized: false`, credentialed wildcard/`origin: true` CORS, and ReDoS (`CWE-1333`). |
+| `RS-SUPPLY-001` / `RS-BUILD-001` / `RS-DEP-*` | Rust | Checks workspace `Cargo.toml` manifests for `*` versions or unpinned `git` deps (missing `rev`), flags malicious `build.rs` shell/network/credential access, and integrates `cargo audit`. |
 | `RS-UNSAFE-001` / `RS-CLIPPY-*` | Rust | Requires preceding `// SAFETY:` comments on production `unsafe` blocks and `unsafe impl`s and integrates `cargo clippy` (`--with-clippy`). |
 | `RS-CRYPTO-001` / `RS-CRYPTO-002` / `RS-AUTH-004` / `RS-DOS-001` | Rust | Catches MD5/SHA-1 calls, fast SHA-2/BLAKE hashes on passwords, non-constant-time `==`, and ReDoS in backtracking `fancy_regex`/`pcre2` crates (exempting linear-time `regex::Regex`). |
 | `GO-CRYPTO-001` / `GO-TLS-001` / `GO-EXEC-001` / `GO-SQL-001` / `GO-PATH-001` / `GO-AUTH-004` / `GO-CRED-001` / `GO-DEP-001` | Go | Catches `crypto/md5` & `crypto/sha1`, `InsecureSkipVerify: true`, `exec.Command("sh", "-c", dynamic)`, `fmt.Sprintf`/`+` SQLi, unguarded `filepath.Join`, timing-unsafe `==`, `os.Getenv` secret fallbacks, and integrates `govulncheck` (`--with-deps-audit`). |
@@ -228,11 +233,11 @@ max_snippets = 5
 
 ## Repository Scaffolding
 
-Seeded with `init-agent-project` from [ai-agent-utils](https://github.com/rctruta/ai-agent-utils), enforcing stdlib claim/hygiene gates (`.gates/`), `ruff` (`E9`, `F`, `B`, `S`), `gitleaks`, external `scratch/` symlink, and SHA-pinned CI.
+Enforces `ruff` (`E9`, `F`, `B`, `S`), `gitleaks`, `ai-sec-gate` Level 4 active hook verification, `ai-sec-gate check-wheel`, and SHA-pinned CI + CodeQL.
 
 ```bash
 uv run pytest
-sh .gates/tests/prove_gates.sh
+uv run ai-sec-gate check . --prove --min-level 4
 ```
 
 ## License

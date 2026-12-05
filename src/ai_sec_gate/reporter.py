@@ -230,6 +230,20 @@ def format_markdown_report(
         lines.append(
             f"| **Suppressed Findings** | **{report.suppressed_count}** (via inline ignore, baseline, or `.ai-sec-gate.toml`) |"
         )
+    suppressed_rules = getattr(report, "suppressed_rules", None) or {}
+    if isinstance(suppressed_rules, dict):
+        rule_parts = [
+            f"{md_table_code(str(rid))}: {int(cnt)}"
+            for rid, cnt in sorted(suppressed_rules.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+            if int(cnt) > 0
+        ]
+        if rule_parts:
+            lines.append(f"| **Suppressed Rules** | {', '.join(rule_parts)} |")
+    ignored_skipped = int(getattr(report, "ignored_files_skipped", 0) or 0)
+    if ignored_skipped > 0:
+        lines.append(
+            f"| **Ignored Files Skipped** | **{ignored_skipped:,}** (excluded/ignored directories; pass `--include-ignored` to audit) |"
+        )
     if report.probes:
         blocked = sum(1 for p in report.probes if p.blocked)
         lines.append(f"| **Active Hook Probes (`--prove`)** | **{blocked} / {len(report.probes)}** blocked |")
