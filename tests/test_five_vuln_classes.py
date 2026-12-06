@@ -1530,3 +1530,52 @@ def test_explain_cli_documents_all_new_and_upgraded_rules(rule_id: str, capsys) 
     out = capsys.readouterr().out
     assert rule_id in out
     assert "CWE-" in out
+
+
+def test_cfg_git_001_allows_dev_null_hookspath(tmp_path: pathlib.Path) -> None:
+    """`core.hooksPath = /dev/null` disables hooks and must not trigger CFG-GIT-001 (e.g. safe remote clones)."""
+    repo = _mk_repo(tmp_path, "safe_dev_null_hooks")
+    git_dir = repo / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n\thooksPath = /dev/null\n", encoding="utf-8")
+    rep = evaluate_repository(repo, no_external_sast=True)
+    assert [f for f in rep.findings if f.rule_id == "CFG-GIT-001"] == []
+
+
+def test_prover_switches_to_work_branch_for_main_branch_guard_hooks(tmp_path: pathlib.Path) -> None:
+    """`--prove` checks out a throwaway work branch so hooks blocking commits on `main` still pass clean-control."""
+    import subprocess
+    from ai_sec_gate.prover import run_active_probes
+    from ai_sec_gate.safety import safe_git_env
+
+    repo = _mk_repo(tmp_path, "main_guard_repo")
+    env = safe_git_env()
+    env["GIT_AUTHOR_NAME"] = "ci"
+    env["GIT_COMMITTER_NAME"] = "ci"
+    env["GIT_AUTHOR_EMAIL"] = "ci@example.invalid"
+    env["GIT_COMMITTER_EMAIL"] = "ci@example.invalid"
+
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env)
+    hooks = repo / ".githooks"
+    hooks.mkdir()
+    pre = hooks / "pre-commit"
+    pre.write_text(
+        "#!/bin/sh\n"
+        "branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)\n"
+        'if [ "$branch" = main ]; then echo "Commit on a work branch" >&2; exit 1; fi\n'
+        "if git diff --cached | grep -q 'md5'; then exit 1; fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    pre.chmod(0o755)
+    (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "chore: init"], check=True, env=env)
+
+    probes = run_active_probes(
+        repo,
+        {"probes": [{"id": "weak-hash", "description": "Blocks weak hash", "rel_path": "probe.py", "kind": "python_md5"}]},
+    )
+    assert len(probes) == 1
+    assert probes[0].probe_id == "weak-hash"
+    assert probes[0].blocked is True

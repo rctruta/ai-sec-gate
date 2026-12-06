@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-sec-gate"
-version = "1.4.1"
+version = "1.4.2"
 description = "Zero-dependency security posture verifier, semantic OWASP/AI-surface analyzer (Python/JS/TS/Rust/Go), behavioral KDF test helpers, and active hook prover."
 readme = "README.md"
 license = { file = "LICENSE" }
