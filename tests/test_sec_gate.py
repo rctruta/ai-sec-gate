@@ -1678,6 +1678,7 @@ def test_markdown_owner_report_snippets_redaction_hotspots_and_explain(tmp_path:
     )
 
     md_path = tmp_path / "out" / "audit.md"
+    capsys.readouterr()
     rc = main(
         [
             "check",
@@ -1692,6 +1693,10 @@ def test_markdown_owner_report_snippets_redaction_hotspots_and_explain(tmp_path:
         ]
     )
     assert rc == 1
+    stdout = capsys.readouterr().out.strip()
+    assert len(stdout.splitlines()) == 1
+    assert "Report written to" in stdout
+    assert "RS-UNSAFE-001" not in stdout
     assert md_path.is_file()
     md = md_path.read_text(encoding="utf-8")
 
