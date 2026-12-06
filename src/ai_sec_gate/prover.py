@@ -258,6 +258,13 @@ def run_active_probes(target_root: pathlib.Path, cfg: dict[str, Any]) -> list[Pr
                 timeout=30,
                 env=env,
             )
+            subprocess.run(
+                safe_git_read_cmd("git", clone_dir, "checkout", "-q", "-B", "ai-sec-gate-probe"),
+                check=True,
+                capture_output=True,
+                timeout=10,
+                env=env,
+            )
             hooks_dir = clone_dir / ".githooks"
             if hooks_dir.is_dir() and not hooks_dir.is_symlink() and is_confined_path(clone_dir, hooks_dir):
                 subprocess.run(

@@ -1047,7 +1047,7 @@ class AgentSurfaceAdapter(LanguageAdapter):
                     flagged_reason = f"`core.fsmonitor` executes helper `{val}`"
                 elif key == "sshcommand" and val and val_low != "false":
                     flagged_reason = f"`core.sshCommand` executes `{val}`"
-                elif key == "hookspath" and val:
+                elif key == "hookspath" and val and val_low not in ("/dev/null", "nul"):
                     norm_parts = val.replace("\\", "/").split("/")
                     if val.startswith(("/", "~", "\\")) or ".." in norm_parts or not is_confined_path(root, root / val):
                         flagged_reason = f"`core.hooksPath` points outside the repository (`{val}`)"
