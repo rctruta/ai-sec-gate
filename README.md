@@ -15,33 +15,35 @@ General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken
 
 ## Quickstart (Run Anywhere with `uvx` — No Install Required)
 
+> Use `uvx --refresh` (or `uv tool upgrade ai-sec-gate` if installed globally) so `uv` checks PyPI for the latest release instead of reusing an older cached version.
+
 ```bash
 # Scan the current repository or any local directory
-uvx ai-sec-gate check .
-uvx ai-sec-gate check /path/to/any-repo
+uvx --refresh ai-sec-gate check .
+uvx --refresh ai-sec-gate check /path/to/any-repo
 
 # Scan any public Git repository directly (safe shallow clone, hooks disabled)
-uvx ai-sec-gate check https://github.com/owner/repo
-uvx ai-sec-gate check github:owner/repo@main
+uvx --refresh ai-sec-gate check https://github.com/owner/repo
+uvx --refresh ai-sec-gate check github:owner/repo@main
 
 # Scan any PyPI package directly (safe sdist/wheel extraction, no code execution)
-uvx ai-sec-gate check pypi:some-package
-uvx ai-sec-gate check pypi:some-package==1.2.3
+uvx --refresh ai-sec-gate check pypi:some-package
+uvx --refresh ai-sec-gate check pypi:some-package==1.2.3
 
 # Scan a single file or verify a specific rule / posture check in milliseconds (ideal for targeted fixes)
-uvx ai-sec-gate check path/to/file.rs --rule RS-UNSAFE-001
-uvx ai-sec-gate check crates/my-crate --rule RS-UNSAFE-001
-uvx ai-sec-gate check . --posture POSTURE-CI-SHA,POSTURE-DEP-AUDIT
+uvx --refresh ai-sec-gate check path/to/file.rs --rule RS-UNSAFE-001
+uvx --refresh ai-sec-gate check crates/my-crate --rule RS-UNSAFE-001
+uvx --refresh ai-sec-gate check . --posture POSTURE-CI-SHA,POSTURE-DEP-AUDIT
 
-# Generate an owner-ready Markdown audit report (code snippets, crate/file hotspots, & copy-paste fixes)
-uvx ai-sec-gate check https://github.com/owner/repo --report audit-report.md
+# Generate an owner-ready Markdown audit report (writes file + concise 1-line stdout summary)
+uvx --refresh ai-sec-gate check https://github.com/owner/repo --report audit-report.md
 
 # Explain any rule or posture check (CWE, OWASP mapping, real-world impact, & remediation)
-uvx ai-sec-gate explain PY-CRYPTO-002
-uvx ai-sec-gate explain --all
+uvx --refresh ai-sec-gate explain PY-CRYPTO-002
+uvx --refresh ai-sec-gate explain --all
 
 # Verify built Python wheels contain no stray files, secrets/.env, or local home paths before publishing
-uvx ai-sec-gate check-wheel dist/*.whl
+uvx --refresh ai-sec-gate check-wheel dist/*.whl
 ```
 
 > Remote targets (`https://...`, `github:...`, `pypi:...`) are scanned statically in an isolated temporary directory with git hooks and symlinks disabled; `--prove` is refused on remote targets so untrusted repository hooks are never executed.
@@ -104,7 +106,7 @@ Drop `ai-sec-gate` into any GitHub Actions workflow in one step, optionally uplo
 
 ```bash
 # Run latest release directly from PyPI and emit Shields.io badge JSON + SARIF v2.1.0
-uvx ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
+uvx --refresh ai-sec-gate check . --prove --with-deps-audit --min-level 4 \
   --badge /tmp/sec-posture.json --sarif /tmp/ai-sec-gate.sarif
 
 # Or pin explicitly to an immutable 40-char release SHA
