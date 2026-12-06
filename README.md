@@ -9,9 +9,10 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://github.com/rctruta/ai-sec-gate/blob/main/LICENSE)
 [![Docs: CC BY 4.0](https://img.shields.io/badge/Docs-CC_BY_4.0-8b5cf6.svg)](https://creativecommons.org/licenses/by/4.0/)
 
-Zero-dependency security posture verifier, semantic crypto/auth analyzer, behavioral KDF test helper library, and active hook prover for repositories written with AI coding agents.
+**Deterministic security posture gate for repositories built with AI coding agents.**
+Not an LLM runtime guardrail — `ai-sec-gate` is a zero-dependency CLI that verifies the code, CI workflows, and git hooks your coding agents ship (Python, JS/TS, Rust, and Go).
 
-General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken primitives like `md5` or `eval`, yet miss AI-era failure modes: invisible Unicode prompt-injection tags in `AGENTS.md` / `.cursorrules`, unpinned MCP server runners (`npx -y`), plain `sha256` on user passwords, catastrophic ReDoS regexes (`CWE-1333`), JWT/CORS verification bypasses, unpinned `trust_remote_code=True` model loads, `os.path.join` traversal traps, and undocumented Rust `unsafe` blocks. `ai-sec-gate` pairs semantic source and AI-surface checks across Python, JS/TS, Rust, and Go (covering OWASP Top 10 2021 + OWASP LLM Top 10 2025) with repository posture verification and isolated red-team hook probes.
+General-purpose linters (`ruff --select S`, Bandit, ESLint, Clippy) catch broken primitives like `md5` or `eval`, yet miss AI-era failure modes: invisible Unicode prompt-injection tags in `AGENTS.md` / `.cursorrules`, unpinned MCP server runners (`npx -y`), plain `sha256` on user passwords, catastrophic ReDoS regexes (`CWE-1333`), JWT/CORS verification bypasses, unpinned `trust_remote_code=True` model loads, `os.path.join` traversal traps, and undocumented Rust `unsafe` blocks. `ai-sec-gate` combines semantic source and AI-surface checks (OWASP Top 10 2021 + OWASP LLM Top 10 2025), repository posture verification, isolated red-team hook probes (`--prove`), and behavioral KDF test helpers under one Level 1–4 maturity gate.
 
 ## Quickstart (Run Anywhere with `uvx` — No Install Required)
 
