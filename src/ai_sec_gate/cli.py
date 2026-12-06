@@ -469,6 +469,12 @@ def main(argv: list[str] | None = None) -> int:
                 max_snippets_per_rule=effective_max_snippets,
             )
         )
+    elif getattr(args, "report", None):
+        print(
+            f"ai-sec-gate: {sanitize_terminal(report.target)} — "
+            f"Level {int(report.level)} ({report.level.name}), "
+            f"{len(report.findings)} finding(s). Report written to {sanitize_terminal(str(args.report))}"
+        )
     else:
         print(_format_text(report, targeted_label=targeted_label))
 
