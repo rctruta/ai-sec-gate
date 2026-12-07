@@ -13,6 +13,26 @@ _HOME_PATH_RE = re.compile(rb"/U" rb"sers/[A-Za-z0-9._-]+|/h" rb"ome/[A-Za-z0-9.
 _TEXT_EXTS = (".py", ".md", ".txt", ".yaml", ".yml", ".json", ".sh", ".cfg", ".toml")
 _FORBIDDEN_BASENAMES = frozenset({".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
 _FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+_FORBIDDEN_TOP_LEVEL = frozenset(
+    {
+        "tests",
+        "test",
+        "scratch",
+        "build",
+        "dist",
+        "venv",
+        ".venv",
+        "docs",
+        "scripts",
+        "skills",
+        "infrastructure",
+        "examples",
+        "benchmarks",
+        "notebooks",
+        "node_modules",
+    }
+)
+_SAFE_PKG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_WHEEL_BYTES = 100 * 1024 * 1024
 _MAX_MEMBER_SCAN_BYTES = 2 * 1024 * 1024
 
@@ -60,13 +80,56 @@ def _detect_package_name(zf: zipfile.ZipFile, wheel_path: pathlib.Path) -> str:
     return re.sub(r"[-.]+", "_", wheel_path.name.split("-", 1)[0]).lower()
 
 
-def _is_allowed_top_level(top: str, pkg_name: str) -> bool:
-    if top == pkg_name or top == f"{pkg_name}.py":
+def _is_own_dist_info(top: str, pkg_name: str) -> bool:
+    if not top.endswith((".dist-info", ".data")):
+        return False
+    prefix = top.rsplit(".", 1)[0].split("-", 1)[0]
+    return re.sub(r"[-.]+", "_", prefix).lower() == pkg_name
+
+
+def _detect_allowed_packages(zf: zipfile.ZipFile, pkg_name: str) -> set[str]:
+    """Return allowed top-level import packages for a wheel.
+
+    Starts with the normalized distribution name and adds non-forbidden import
+    packages explicitly declared in the wheel's own ``.dist-info/top_level.txt``
+    or ``.dist-info/entry_points.txt`` (supporting packages whose PyPI name
+    differs from their import package, e.g. ``sqlbenchdag`` -> ``sql_benchmarks``).
+    """
+    allowed: set[str] = {pkg_name}
+    for name in zf.namelist():
+        norm = name.replace("\\", "/")
+        parts = norm.split("/")
+        if len(parts) != 2 or not _is_own_dist_info(parts[0], pkg_name):
+            continue
+        if parts[1] == "top_level.txt":
+            try:
+                raw = zf.read(name).decode("utf-8", errors="ignore")
+            except (OSError, zipfile.BadZipFile, RuntimeError):
+                continue
+            for line in raw.splitlines():
+                cand = line.strip()
+                if _SAFE_PKG_IDENT_RE.match(cand) and cand.lower() not in _FORBIDDEN_TOP_LEVEL:
+                    allowed.add(cand)
+        elif parts[1] == "entry_points.txt":
+            try:
+                raw = zf.read(name).decode("utf-8", errors="ignore")
+            except (OSError, zipfile.BadZipFile, RuntimeError):
+                continue
+            for line in raw.splitlines():
+                if "=" not in line or line.lstrip().startswith(("[", "#")):
+                    continue
+                target = line.split("=", 1)[1].strip()
+                root_mod = target.split(":", 1)[0].split(".", 1)[0].strip()
+                if _SAFE_PKG_IDENT_RE.match(root_mod) and root_mod.lower() not in _FORBIDDEN_TOP_LEVEL:
+                    allowed.add(root_mod)
+    return allowed
+
+
+def _is_allowed_top_level(top: str, pkg_name: str, allowed_pkgs: set[str] | None = None) -> bool:
+    pkgs = allowed_pkgs if allowed_pkgs is not None else {pkg_name}
+    if top in pkgs or any(top == f"{p}.py" for p in pkgs):
         return True
-    if top.endswith((".dist-info", ".data")):
-        prefix = top.rsplit(".", 1)[0].split("-", 1)[0]
-        return re.sub(r"[-.]+", "_", prefix).lower() == pkg_name
-    return False
+    return _is_own_dist_info(top, pkg_name)
 
 
 def verify_wheel(wheel_path: pathlib.Path) -> WheelReport:
@@ -103,6 +166,7 @@ def verify_wheel(wheel_path: pathlib.Path) -> WheelReport:
 
     with zf:
         pkg_name = _detect_package_name(zf, wheel_path)
+        allowed_pkgs = _detect_allowed_packages(zf, pkg_name)
         report = WheelReport(wheel=str(wheel_path), package=pkg_name)
 
         for info in zf.infolist():
@@ -126,12 +190,12 @@ def verify_wheel(wheel_path: pathlib.Path) -> WheelReport:
                 continue
 
             top = parts[0] if parts else ""
-            if not _is_allowed_top_level(top, pkg_name):
+            if not _is_allowed_top_level(top, pkg_name, allowed_pkgs):
                 report.issues.append(
                     WheelIssue(
                         "WHEEL-STRAY",
                         name,
-                        f"Stray top-level entry '{top}' outside package '{pkg_name}/' and dist-info.",
+                        f"Stray top-level entry '{top}' outside declared package(s) {sorted(allowed_pkgs)} and dist-info.",
                     )
                 )
 

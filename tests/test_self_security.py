@@ -822,3 +822,36 @@ def test_v130_shell_wrapper_ssrf_ci_perm_and_check_wheel(tmp_path: pathlib.Path,
     assert main(["check-wheel", str(bad_whl), "--format", "json"]) == 1
     out_json = json.loads(capsys.readouterr().out)
     assert out_json[0]["passed"] is False
+
+
+def test_check_wheel_allows_declared_top_level_import_package_and_blocks_forbidden(tmp_path: pathlib.Path) -> None:
+    """v1.4.4: PyPI dist name != import package (e.g. sqlbenchdag -> sql_benchmarks) passes via top_level.txt,
+    while forbidden top-level dirs (tests, scratch) and undeclared stray dirs remain blocked."""
+    from ai_sec_gate.wheel import verify_wheel
+
+    # Clean wheel where dist name ('sqlbenchdag') differs from import package ('sql_benchmarks')
+    aliased_whl = tmp_path / "sqlbenchdag-0.3.0-py3-none-any.whl"
+    with zipfile.ZipFile(aliased_whl, "w") as zf:
+        zf.writestr("sql_benchmarks/__init__.py", "__version__ = '0.3.0'\n")
+        zf.writestr(
+            "sqlbenchdag-0.3.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: sqlbenchdag\nVersion: 0.3.0\n",
+        )
+        zf.writestr("sqlbenchdag-0.3.0.dist-info/top_level.txt", "sql_benchmarks\n")
+    assert verify_wheel(aliased_whl).passed
+
+    # Forbidden dir ('tests' or 'scratch') must STILL fail even if listed in top_level.txt
+    leaky_whl = tmp_path / "sqlbenchdag-0.3.0-py3-none-any.whl"
+    with zipfile.ZipFile(leaky_whl, "w") as zf:
+        zf.writestr("sql_benchmarks/__init__.py", "__version__ = '0.3.0'\n")
+        zf.writestr("tests/test_leak.py", "assert True\n")
+        zf.writestr("stray_dir/extra.py", "X = 1\n")
+        zf.writestr(
+            "sqlbenchdag-0.3.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: sqlbenchdag\nVersion: 0.3.0\n",
+        )
+        zf.writestr("sqlbenchdag-0.3.0.dist-info/top_level.txt", "sql_benchmarks\ntests\n")
+    rep = verify_wheel(leaky_whl)
+    assert not rep.passed
+    stray_members = {i.member for i in rep.issues if i.code == "WHEEL-STRAY"}
+    assert stray_members == {"tests/test_leak.py", "stray_dir/extra.py"}
