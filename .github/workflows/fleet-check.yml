@@ -29,6 +29,8 @@ jobs:
             "rctruta/harness-bench"
             "rctruta/nodes26"
             "rctruta/rctruta.github.io"
+            "rctruta/sql-benchmarks-dagster"
+            "rctruta/contribeross"
           )
           TOOL_VER="$(.venv/bin/python -c 'import ai_sec_gate; print(ai_sec_gate.__version__)')"
           FAILED=0
