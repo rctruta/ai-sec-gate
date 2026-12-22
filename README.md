@@ -43,6 +43,9 @@ uvx ai-sec-gate explain --all
 
 # Verify built Python wheels contain no stray files, secrets/.env, or local home paths before publishing
 uvx ai-sec-gate check-wheel dist/*.whl
+
+# Render or drift-check the deterministic OWASP / CWE / NIST AI RMF 1.0 crosswalk (see COMPLIANCE.md)
+uvx ai-sec-gate compliance --check COMPLIANCE.md
 ```
 
 > Remote targets (`https://...`, `github:...`, `pypi:...`) are scanned statically in an isolated temporary directory with git hooks and symlinks disabled; `--prove` is refused on remote targets so untrusted repository hooks are never executed.

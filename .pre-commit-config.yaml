@@ -18,9 +18,11 @@
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
     hooks:
       - id: check-ast                 # every Python file parses
+      - id: check-symlinks            # reject broken symlinks before commit
+      - id: forbid-submodules         # prevent unreviewed git submodule supply-chain drift
       - id: detect-private-key
       - id: check-merge-conflict
       - id: check-yaml
@@ -51,5 +53,11 @@ repos:
       - id: ai-sec-gate-self
         name: ai-sec-gate semantic & posture self-check
         entry: python3 -c "import sys; sys.path.insert(0, 'src'); from ai_sec_gate.cli import main; raise SystemExit(main(['check', '.']))"
+        language: system
+        pass_filenames: false
+
+      - id: compliance-crosswalk
+        name: verify rules.toml field order & COMPLIANCE.md zero-drift
+        entry: python3 -c "import sys; sys.path.insert(0, 'src'); from ai_sec_gate.cli import main; raise SystemExit(main(['compliance', '--check', 'COMPLIANCE.md']))"
         language: system
         pass_filenames: false

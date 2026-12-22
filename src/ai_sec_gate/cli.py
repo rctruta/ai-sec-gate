@@ -7,6 +7,7 @@ import pathlib
 import sys
 
 from ai_sec_gate import __version__
+from ai_sec_gate.compliance import render_compliance_markdown, validate_rules_toml_field_order
 from ai_sec_gate.config import load_config
 from ai_sec_gate.models import MaturityLevel, SecurityReport
 from ai_sec_gate.posture import POSTURE_CHECK_IDS, normalize_posture_filters
@@ -262,6 +263,13 @@ def build_parser() -> argparse.ArgumentParser:
     wheel_p.add_argument("wheels", nargs="*", help="Path(s) to .whl files (defaults to dist/*.whl).")
     wheel_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
 
+    comp_p = sub.add_parser(
+        "compliance",
+        help="Render or verify the deterministic OWASP / CWE / NIST AI RMF 1.0 compliance crosswalk from rules.toml.",
+    )
+    comp_p.add_argument("--write", metavar="FILE", help="Write rendered Markdown crosswalk to FILE.")
+    comp_p.add_argument("--check", metavar="FILE", help="Verify rules.toml canonical field order and zero drift against FILE.")
+
     return parser
 
 
@@ -290,7 +298,9 @@ def _write_sidecar_outputs(report: SecurityReport, args: argparse.Namespace) -> 
 
 def main(argv: list[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if not args_list or (args_list[0] not in ("check", "prove", "explain", "check-wheel", "-h", "--help", "--version")):
+    if not args_list or (
+        args_list[0] not in ("check", "prove", "explain", "check-wheel", "compliance", "-h", "--help", "--version")
+    ):
         args_list = ["check", *args_list]
 
     parser = build_parser()
@@ -310,6 +320,38 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(format_wheel_report_text(reports))
         return 0 if all(r.passed for r in reports) else 1
+
+    if args.command == "compliance":
+        violations = validate_rules_toml_field_order()
+        if violations:
+            for v in violations:
+                print(f"Error: {sanitize_terminal(v)}", file=sys.stderr)
+            return 1
+        rendered = render_compliance_markdown()
+        if getattr(args, "write", None):
+            out_path = pathlib.Path(args.write)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+            print(f"Compliance crosswalk written to {sanitize_terminal(str(out_path))}")
+            return 0
+        if getattr(args, "check", None):
+            check_path = pathlib.Path(args.check)
+            try:
+                existing = check_path.read_text(encoding="utf-8")
+            except OSError:
+                print(f"Error: compliance crosswalk not found at '{sanitize_terminal(str(check_path))}'.", file=sys.stderr)
+                return 1
+            if existing != rendered:
+                print(
+                    f"Error: '{sanitize_terminal(str(check_path))}' is out of sync with rules.toml. "
+                    f"Run 'ai-sec-gate compliance --write {sanitize_terminal(str(check_path))}'.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Compliance crosswalk '{sanitize_terminal(str(check_path))}' is up to date.")
+            return 0
+        print(rendered, end="")
+        return 0
 
     if args.command == "explain":
         if args.show_all or not args.rule_id:
