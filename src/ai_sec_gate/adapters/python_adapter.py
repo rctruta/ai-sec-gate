@@ -30,7 +30,14 @@ TOY_CIPHER_FN_HINTS = ("caesar", "cipher", "encrypt", "obfuscate", "rot13")
 RE_CALL_NAMES = frozenset({"compile", "search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer"})
 RE_ANCHORED_CALL_NAMES = frozenset({"match", "fullmatch"})
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-PATH_GUARD_ATTRS = frozenset({"is_relative_to", "commonpath", "basename"})
+# CodeQL `py/path-injection` recognizes `.is_relative_to()`, `basename`, and explicit
+# `.startswith(root + os.sep)` checks — NOT `os.path.commonpath()`.
+PATH_GUARD_ATTRS = frozenset({"is_relative_to", "basename"})
+URL_DOMAIN_LITERAL_RE = re.compile(
+    r"^(?:https?://)?(?:[a-z0-9-]++\.)++(?:com|org|net|io|ai|dev|edu|gov|co|app)/?$",
+    re.IGNORECASE,
+)
+UNSAFE_SSH_HOST_POLICIES = frozenset({"AutoAddPolicy", "WarningPolicy"})
 SSRF_GUARD_ATTRS = frozenset(
     {
         "urlparse",
@@ -786,6 +793,29 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         has_allowlist = False
 
         for ch in _iter_scope_nodes(node):
+            if isinstance(ch, ast.Call) and isinstance(ch.func, ast.Attribute) and ch.func.attr == "startswith" and ch.args:
+                arg0 = ch.args[0]
+                if isinstance(arg0, ast.BinOp) and isinstance(arg0.op, ast.Add):
+                    rhs = arg0.right
+                    if (
+                        (isinstance(rhs, ast.Attribute) and rhs.attr == "sep")
+                        or (isinstance(rhs, ast.Name) and rhs.id == "sep")
+                        or (isinstance(rhs, ast.Constant) and rhs.value in ("/", "\\"))
+                    ):
+                        has_guard = True
+                elif isinstance(arg0, ast.JoinedStr) and arg0.values:
+                    last_v = arg0.values[-1]
+                    if (
+                        (isinstance(last_v, ast.Constant) and isinstance(last_v.value, str) and last_v.value.endswith(("/", "\\")))
+                        or (
+                            isinstance(last_v, ast.FormattedValue)
+                            and (
+                                (isinstance(last_v.value, ast.Attribute) and last_v.value.attr == "sep")
+                                or (isinstance(last_v.value, ast.Name) and last_v.value.id == "sep")
+                            )
+                        )
+                    ):
+                        has_guard = True
             if isinstance(ch, ast.Attribute):
                 attr = ch.attr
                 if attr in PATH_GUARD_ATTRS:
@@ -1352,6 +1382,30 @@ class _SecurityASTVisitor(ast.NodeVisitor):
                     line=node.lineno,
                     message=f"TLS certificate verification disabled (`verify=False`) in `.{node.func.attr}()` (CWE-295).",
                     remediation="Remove `verify=False` or pass a trusted CA bundle path to `verify=`.",
+                )
+            )
+            return
+
+        # 3b. PY-TLS-001: Paramiko AutoAddPolicy / WarningPolicy disables SSH host key validation (CWE-295)
+        ssh_policy_name = (
+            target.rsplit(".", 1)[-1]
+            if target
+            else (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+        )
+        if ssh_policy_name in UNSAFE_SSH_HOST_POLICIES:
+            self.findings.append(
+                Finding(
+                    rule_id="PY-TLS-001",
+                    severity="HIGH",
+                    language="python",
+                    path=self.rel_path,
+                    line=node.lineno,
+                    message=f"SSH host key validation disabled via `{ssh_policy_name}()` (CWE-295 / MITM risk).",
+                    remediation="Load trusted host keys (`load_system_host_keys()`) and use `paramiko.RejectPolicy()`.",
                 )
             )
             return
@@ -2009,35 +2063,57 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         }
 
     def visit_Compare(self, node: ast.Compare) -> None:
-        if not self.is_test_file:
-            operands: list[ast.expr] = [node.left, *node.comparators]
-            for idx, op in enumerate(node.ops):
-                if not isinstance(op, (ast.Eq, ast.NotEq)):
-                    continue
-                lhs_expr = operands[idx]
-                rhs_expr = operands[idx + 1]
-                if (isinstance(rhs_expr, ast.Constant) and rhs_expr.value in (None, "", b"")) or (
-                    isinstance(lhs_expr, ast.Constant) and lhs_expr.value in (None, "", b"")
-                ):
-                    continue
-                lhs_names = self._expr_provenance(lhs_expr, exclude_call_funcs=True)
-                rhs_names = self._expr_provenance(rhs_expr, exclude_call_funcs=True)
-                all_names = lhs_names | rhs_names
-                if any(nm.endswith(EXAMPLE_VAR_SUFFIXES) for nm in all_names):
-                    continue
-                if _matches_any(all_names, self.secret_cmp_keywords):
-                    self.findings.append(
-                        Finding(
-                            rule_id="PY-AUTH-004",
-                            severity="MEDIUM",
-                            language="python",
-                            path=self.rel_path,
-                            line=node.lineno,
-                            message="Direct '=='/'!=' comparison on secret/digest variable leaks timing side-channels.",
-                            remediation="Compare digests, signatures, and tokens with hmac.compare_digest(a, b).",
-                        )
+        operands: list[ast.expr] = [node.left, *node.comparators]
+        for idx, op in enumerate(node.ops):
+            lhs_expr = operands[idx]
+            rhs_expr = operands[idx + 1]
+            # PY-URL-001: incomplete URL substring sanitization (applies to src/ and tests/, matching CodeQL)
+            if (
+                isinstance(op, (ast.In, ast.NotIn))
+                and isinstance(lhs_expr, ast.Constant)
+                and isinstance(lhs_expr.value, str)
+                and URL_DOMAIN_LITERAL_RE.fullmatch(lhs_expr.value.strip())
+                and not isinstance(rhs_expr, (ast.Tuple, ast.List, ast.Set, ast.Dict))
+            ):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-URL-001",
+                        severity="HIGH",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message=(
+                            f"Incomplete URL substring check (`{lhs_expr.value!r} in ...`) can be bypassed "
+                            "by attacker-controlled paths/subdomains (CWE-20)."
+                        ),
+                        remediation="Parse with `urllib.parse.urlparse()` and validate `scheme` and `hostname` explicitly (or assert exact prefixes/paths in tests).",
                     )
-                    break
+                )
+                continue
+            if self.is_test_file or not isinstance(op, (ast.Eq, ast.NotEq)):
+                continue
+            if (isinstance(rhs_expr, ast.Constant) and rhs_expr.value in (None, "", b"")) or (
+                isinstance(lhs_expr, ast.Constant) and lhs_expr.value in (None, "", b"")
+            ):
+                continue
+            lhs_names = self._expr_provenance(lhs_expr, exclude_call_funcs=True)
+            rhs_names = self._expr_provenance(rhs_expr, exclude_call_funcs=True)
+            all_names = lhs_names | rhs_names
+            if any(nm.endswith(EXAMPLE_VAR_SUFFIXES) for nm in all_names):
+                continue
+            if _matches_any(all_names, self.secret_cmp_keywords):
+                self.findings.append(
+                    Finding(
+                        rule_id="PY-AUTH-004",
+                        severity="MEDIUM",
+                        language="python",
+                        path=self.rel_path,
+                        line=node.lineno,
+                        message="Direct '=='/'!=' comparison on secret/digest variable leaks timing side-channels.",
+                        remediation="Compare digests, signatures, and tokens with hmac.compare_digest(a, b).",
+                    )
+                )
+                break
         self.generic_visit(node)
 
     def _check_bypass_exec_temp_ssti(self, node: ast.Call) -> None:

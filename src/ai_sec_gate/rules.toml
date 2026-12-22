@@ -355,7 +355,21 @@ title = "Unguarded Path Join / Path Traversal (`os.path.join` or `Path / untrust
 cwe = "CWE-22"
 owasp = "OWASP A01:2021 Broken Access Control"
 why = "In Python, `os.path.join(base, '/etc/passwd')` and `Path(base) / '/etc/passwd'` completely discard `base` on absolute inputs or escape via `..` segments."
-action = "Resolve the joined path (`(Path(base) / user_input).resolve()`) and verify `resolved.is_relative_to(Path(base).resolve())` before accessing disk."
+action = "Resolve the joined path and verify `resolved.is_relative_to(Path(base).resolve())` or `os.path.realpath(path).startswith(os.path.realpath(base) + os.sep)` (CodeQL does not treat `os.path.commonpath()` as a path-injection sanitizer)."
+
+[rule_docs.PY-URL-001]
+title = "Incomplete URL Substring Sanitization (`'domain.tld' in url`)"
+cwe = "CWE-20"
+owasp = "OWASP A03:2021 Injection"
+why = "Checking `'github.com/' in url` can be bypassed by attacker-controlled URLs such as `https://evil.example/github.com/repo` and triggers CodeQL `py/incomplete-url-substring-sanitization` in both source and test files."
+action = "Parse URLs with `urllib.parse.urlparse()` and check `parsed.scheme` and `(parsed.hostname or '').lower()` explicitly."
+
+[rule_docs.JS-URL-001]
+title = "Incomplete URL Substring Sanitization in JS/TS (`.includes('domain.tld')`)"
+cwe = "CWE-20"
+owasp = "OWASP A03:2021 Injection"
+why = "Checking `url.includes('github.com')` or `url.indexOf('github.com')` can be bypassed by crafted subdomains or path segments and triggers CodeQL `js/incomplete-url-substring-sanitization`."
+action = "Parse URLs with `new URL(value)` and verify `parsed.protocol` and `parsed.hostname` explicitly."
 
 [rule_docs.PY-ARCHIVE-001]
 title = "Unsafe Archive Extraction / Zip-Tar Slip (`extractall` / `extract` / `unpack_archive`)"
