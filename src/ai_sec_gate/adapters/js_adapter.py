@@ -53,6 +53,10 @@ XSS_DANGEROUS_HTML_RE = re.compile(r"\bdangerouslySetInnerHTML\b")
 XSS_INNER_HTML_RE = re.compile(r"\.\s*+innerHTML\s*+=(?!=)\s*+(?!['\"`]\s*+['\"`])")
 JS_PATH_JOIN_RE = re.compile(r"\bpath\s*+\.\s*+(?:join|resolve)\s*+\(([^()]{1,240}+)\)")
 JS_PATH_GUARD_RE = re.compile(r"\b(?:startsWith|basename|relative)\s*+\(")
+JS_URL_SUBSTR_RE = re.compile(
+    r"\.\s*+(?:includes|indexOf)\s*+\(\s*+['\"`](?:https?://)?(?:[a-z0-9-]++\.)++(?:com|org|net|io|ai|dev|edu|gov|co|app)/?['\"`]",
+    re.IGNORECASE,
+)
 JS_EXAMPLE_IDENT_HINTS = ("example", "placeholder", "default", "sample", "template")
 TLS_BYPASS_PROP_RE = re.compile(r"\brejectUnauthorized\s*:\s*false\b")
 TLS_BYPASS_ENV_RE = re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"`]?0['\"`]?")
@@ -608,6 +612,20 @@ class JavaScriptAdapter(LanguageAdapter):
                             )
                         )
                         break
+
+            # 11. Incomplete URL substring sanitization (JS-URL-001)
+            if ("includes" in nc_line or "indexOf" in nc_line) and JS_URL_SUBSTR_RE.search(nc_line):
+                findings.append(
+                    Finding(
+                        rule_id="JS-URL-001",
+                        severity="HIGH",
+                        language=self.language,
+                        path=rel,
+                        line=lineno,
+                        message="Incomplete URL substring check (`.includes()` / `.indexOf()` on a domain literal) can be bypassed by crafted URLs (CWE-20).",
+                        remediation="Parse with `new URL(value)` and verify `parsed.protocol` and `parsed.hostname` explicitly.",
+                    )
+                )
 
         return findings
 
